@@ -249,6 +249,13 @@ def send_message(text: str, disable_preview: bool = True,
             return True, f"PARTIAL split×{len(parts)} | " + " | ".join(infos)
         return ok_all, f"split×{len(parts)} | " + " | ".join(infos)
 
+    # 全部推播靜音 (2026-12-01 使用者要求): 預設所有推播都不響鈴、不震動, 訊息照常送達。
+    # 想恢復「重要警報響鈴」→ 在 workflow 的 env 加 PUSH_SILENT: "0" (或把這裡的預設 "1" 改成 "0")。
+    import os as _os_s
+    _silent_env = str(_os_s.environ.get("PUSH_SILENT", "1")).strip().lower()
+    if not disable_notification and _silent_env not in ("0", "false", "no", "off"):
+        disable_notification = True
+
     try:
         import datetime as _dt_q
         _hr_tpe = (_dt_q.datetime.utcnow() + _dt_q.timedelta(hours=8)).hour

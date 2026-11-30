@@ -288,6 +288,11 @@ python -m unittest discover -s scripts -p test_dashboard_ui.py   # 真實 Stream
 
 ## 更新紀錄
 
+### 2026-12-01
+- **所有推播改成靜音**（`radar/notify/notifier.py`）：訊息照常送達，但手機不響鈴、不震動（包含原本會響的持倉新聞、
+  🚨 / 🔴 高優先警報、開盤 / 收盤主推）。想恢復重要警報響鈴：在 workflow 的 `env` 加 `PUSH_SILENT: "0"`，
+  或把 `notifier.py` 裡 `PUSH_SILENT` 的預設值 `"1"` 改成 `"0"`。
+
 ### 2026-11-27
 - **GitHub 內建準時排程器**（`punctual_scheduler.yml`）：不需 cron-job.org 或個人 token，接力常駐、準點觸發全部
   18 個時間點（含盤中監控）。cron-job.org 改為備選。
