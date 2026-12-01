@@ -14,9 +14,10 @@ Streamlit 網站 + GitHub Actions 排程推播。手機 / 桌機都能開，涵�
 3. [部署](#部署)
 4. [推播延遲（重要）](#推播延遲重要)
 5. [Telegram 互動查詢](#telegram-互動查詢)
-6. [政策情境族群：2027 民主黨國會](#政策情境族群2027-民主黨國會)
-7. [本機開發與測試](#本機開發與測試)
-8. [已知限制](#已知限制)
+6. [手機版（Android 免費）](#手機版android-免費)
+7. [政策情境族群：2027 民主黨國會](#政策情境族群2027-民主黨國會)
+8. [本機開發與測試](#本機開發與測試)
+9. [已知限制](#已知限制)
 
 ---
 
@@ -31,6 +32,7 @@ Streamlit 網站 + GitHub Actions 排程推播。手機 / 桌機都能開，涵�
 | 💼 持倉 / ⭐ 自選 | 停損、漲跌門檻、條件觸發（價位、均線、KD、MACD；**觸發即推播**，收盤後判斷交叉） |
 | 📦 主動式 ETF | 00981A 前十大持股異動監控（MoneyDJ） |
 | 💬 Telegram 查詢 | 在 Telegram 輸入 `2330`、`NVDA`、`台積電` 或 `/q 代號`，回傳網頁「個股分析」同一套內容，附籌碼 / 新聞 / AI 按鈕 |
+| 📱 手機版 | 網址加 `?view=m`：搜尋代號 / 名稱，總覽 / 籌碼 / 新聞 / 深度 / AI 五個區塊，自選股與最近查過一鍵查詢 |
 | ✈️ 排程推播 | 晨報、盤前（日韓）、台股開盤 / 中盤 / 盤後、外資籌碼、美股盤前 / 開盤 / 中盤 / 收盤、盤中監控、週報 |
 
 ---
@@ -54,7 +56,7 @@ stock_dashboard/
 │   ├── analysis/               # 分析引擎: 指標、籌碼、題材、族群、AI 評分、進場評估、回測、policy_regime
 │   ├── screeners/              # 選股器: tw_screener / us_screener / upside / actionable_picks …
 │   ├── alerts/                 # 各類排程警報: index_alerts、pre_market_alert、watchlist_alerts …
-│   └── ui/                     # Streamlit 輔助: app_styles、dashboard_actions
+│   └── ui/                     # Streamlit 輔助: app_styles、dashboard_actions、mobile_view (手機版 ?view=m)
 ├── scripts/
 │   ├── market_open_alert.py    # 排程主入口 (依 market 參數分派)
 │   ├── morning_brief.py        # 08:00 晨報
@@ -252,6 +254,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup_cronjob_org.ps
 
 ---
 
+## 手機版（Android 免費）
+
+不用另外架主機、不用上架費：手機版就是現有 Streamlit 網站的另一個畫面，跟 Telegram 機器人用同一套資料。
+
+**安裝（一次，約 1 分鐘）**
+1. 手機用 Chrome 打開你的網站網址，後面加上 `?view=m`，例如 `https://你的app.streamlit.app/?view=m`。
+2. 右上角 ⋮ →「加到主畫面」→ 名稱改成「台美股雷達」→ 新增。
+3. 之後從主畫面的圖示打開，就像一個 App。
+
+**使用**：上方搜尋 `2330`、`台積電`、`NVDA`；下方選 總覽 / 籌碼 / 新聞 / 深度 / AI；🔄 更新、⭐ 加自選、📈 K 線。
+自選股和最近查過的股票會變成按鈕。台股族群比較在背景算，算完卡片自己更新。頁尾「完整版網站」回到原本的大儀表板。
+
+**限制**
+- Streamlit Community Cloud 的 App 約 12 小時沒人用會休眠，休眠後第一次打開要按「Yes, get this app back up」並等約 30~60 秒。
+- 網站目前是公開的，任何知道網址的人都看得到（包含自選股）。想限制只有自己能看：Streamlit Cloud → 這個 App 的
+  Settings → Sharing → 改成只允許指定的 email。
+- 為什麼不做 APK / 獨立 App：需要一台常駐的 API 主機。Hugging Face Spaces 免費 CPU 自 2026 年中起新帳號已不太能用，
+  Google Cloud Run 要綁信用卡，上架 Play 商店要 25 美元，所以先用「現有網站 + 主畫面捷徑」達到免費。
+
+---
+
 ## 政策情境族群：2027 民主黨國會
 
 **背景**：2026-11-03 期中選舉，依 AP / CBS 等初步結果，民主黨拿下**參眾兩院**；2027-01-03 新國會就任，
@@ -323,6 +346,10 @@ python -m unittest discover -s scripts -p test_dashboard_ui.py   # 真實 Stream
 ## 更新紀錄
 
 ### 2026-12-01
+- **📱 手機版**（新 `radar/ui/mobile_view.py`，網址加 `?view=m`）：免費、加到主畫面就能像 App 一樣用，見〈手機版〉。
+- **個股分析量比改成時間校正**（`entry_evaluator._stock_snapshot`）：盤中原本直接除整日均量，美股開盤 1 小時 NVDA
+  顯示 0.12x 並被扣「量縮」分；改用 11/27 的 `intraday_volume` 時間校正（同時間點 1.36x）。網頁個股分析、
+  Telegram 查詢、手機版都受影響。收盤後數值不變。
 - **Telegram 查詢加速**：資料改成平行抓取、基本面快取 6 小時、啟動時預載名稱表 / 大盤 / 自選股，
   台股卡片從約 15 秒降到約 4 秒；按「更新」時沿用 10 分鐘內算好的族群比較。GitHub log 會印出每一步花的時間。
 - **Telegram 新聞去重**：FinMind / Yahoo 與 Google News 一起抓，同一事件不同媒體、不同寫法的標題合併成一則

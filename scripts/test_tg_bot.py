@@ -117,6 +117,17 @@ class NewsDedupeTests(unittest.TestCase):
         self.assertEqual(tg_bot.us_short_name("Apple Inc."), "Apple")
 
 
+class MobileViewTests(unittest.TestCase):
+    def test_html_conversion_keeps_pre_blocks(self):
+        from radar.ui import mobile_view
+        out = mobile_view.tg_html_to_web("<b>A</b>\nB\n<pre>x  1\ny  2</pre>\nC")
+        self.assertEqual(out, "<b>A</b><br>B<br><pre>x  1\ny  2</pre><br>C")
+
+    def test_app_routes_view_m_before_dashboard(self):
+        src = (ROOT / "app.py").read_text(encoding="utf-8")
+        self.assertLess(src.index("mobile_view.render()"), src.index("def _style_pct"))
+
+
 class FlowTests(unittest.TestCase):
     """模擬 Telegram API: 指令 → 先送「查詢中」→ 原地更新成結果卡片。"""
 

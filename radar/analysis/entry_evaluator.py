@@ -111,10 +111,16 @@ def _stock_snapshot(symbol: str, market: str) -> Dict:
         out["today_pct"] = round((last / prev - 1) * 100, 2) if prev > 0 else None
 
         # 量比 (今日量 / 過去 5 日均量)
+        # Bug fix (2026-12-01, audit #2 漏網): 盤中直接除整日均量 → 美股開盤 1 小時正常量只有 ~0.15x,
+        # 評分的「量縮」扣分全員誤判。改用時間校正 (1.0 = 這個時間點的正常量), 收盤後等同原本算法。
         if len(vol) >= 6:
-            avg5 = float(vol.iloc[-6:-1].mean())
-            if avg5 > 0:
-                out["vol_ratio"] = round(float(vol.iloc[-1]) / avg5, 2)
+            from radar.data import intraday_volume as _iv
+            vr = _iv.daily_volume_ratio(daily, market=market, lookback_days=5)
+            if vr is None:
+                avg5 = float(vol.iloc[-6:-1].mean())
+                vr = float(vol.iloc[-1]) / avg5 if avg5 > 0 else None
+            if vr is not None:
+                out["vol_ratio"] = round(float(vr), 2)
 
         # RSI(14)
         if len(close) >= 15:

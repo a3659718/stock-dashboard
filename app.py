@@ -45,6 +45,12 @@ st.set_page_config(
 # 行動裝置友善 CSS — 拆到 app_styles.py
 app_styles.inject_global_css()
 
+# 📱 手機版: 網址加 ?view=m (radar/ui/mobile_view.py), 只渲染精簡查詢頁就結束, 不跑下面整個大儀表板
+if str(st.query_params.get("view", "")).lower() in ("m", "mobile"):
+    from radar.ui import mobile_view
+    mobile_view.render()
+    st.stop()
+
 # ---------------------------------------------------------------------------
 # 紅綠色 helper — 篩選表格漲跌欄位上色
 # 台股 (TW): 紅漲 / 綠跌  ; 美股 (US): 綠漲 / 紅跌

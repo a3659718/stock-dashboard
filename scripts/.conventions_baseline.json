@@ -2,7 +2,7 @@
   "counts": {
     "claim_rollback": 7,
     "cron_coverage": 0,
-    "orphan_keys": 70
+    "orphan_keys": 71
   },
   "items": {
     "claim_rollback": [
@@ -51,13 +51,13 @@
       "key_signals  @ radar/analysis/daily_outlook_advisor.py:302",
       "last_year_revenue  @ radar/analysis/stock_deep_analyzer.py:555",
       "listing_date  @ radar/alerts/ipo_calendar_alert.py:111",
-      "main_broker_net_pct  @ radar/analysis/entry_evaluator.py:484",
+      "main_broker_net_pct  @ radar/analysis/entry_evaluator.py:490",
       "options  @ scripts/test_schedule_guard.py:111",
       "ownership  @ radar/screeners/us_screener.py:385",
       "password  @ Claude outputs/order_bridge.py:751",
       "path  @ scripts/setup_cronjob_org.py:150",
       "rate_5d  @ radar/screeners/us_upside_screener.py:231",
-      "rs_vs_market  @ app.py:3954",
+      "rs_vs_market  @ app.py:3960",
       "scenario  @ radar/analysis/daily_outlook_advisor.py:288",
       "scenario_probability  @ radar/analysis/daily_outlook_advisor.py:290",
       "scores  @ radar/analysis/ai_confidence_scorer.py:92",
@@ -75,12 +75,13 @@
       "trade_action_long  @ radar/analysis/daily_outlook_advisor.py:311",
       "trade_action_short  @ radar/analysis/daily_outlook_advisor.py:312",
       "trading_session  @ radar/analysis/institutional_positioning.py:255",
-      "trigger_id  @ app.py:947",
-      "tw_symbols  @ app.py:3760",
-      "us_symbols  @ app.py:3759",
+      "trigger_id  @ app.py:953",
+      "tw_symbols  @ app.py:3766",
+      "us_symbols  @ app.py:3765",
       "user_count_limit  @ radar/core/system_health.py:199",
       "user_id  @ Claude outputs/order_bridge.py:750",
-      "valuation_label  @ radar/analysis/entry_evaluator.py:333",
+      "valuation_label  @ radar/analysis/entry_evaluator.py:339",
+      "view  @ app.py:49",
       "workflow  @ scripts/punctual_scheduler.py:107",
       "workflow_dispatch  @ scripts/test_schedule_guard.py:107",
       "workflows  @ scripts/setup_cronjob_org.py:150",
