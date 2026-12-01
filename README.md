@@ -13,9 +13,10 @@ Streamlit 網站 + GitHub Actions 排程推播。手機 / 桌機都能開，涵�
 2. [專案結構](#專案結構)
 3. [部署](#部署)
 4. [推播延遲（重要）](#推播延遲重要)
-5. [政策情境族群：2027 民主黨國會](#政策情境族群2027-民主黨國會)
-6. [本機開發與測試](#本機開發與測試)
-7. [已知限制](#已知限制)
+5. [Telegram 互動查詢](#telegram-互動查詢)
+6. [政策情境族群：2027 民主黨國會](#政策情境族群2027-民主黨國會)
+7. [本機開發與測試](#本機開發與測試)
+8. [已知限制](#已知限制)
 
 ---
 
@@ -29,6 +30,7 @@ Streamlit 網站 + GitHub Actions 排程推播。手機 / 桌機都能開，涵�
 | 🧭 市場情緒 | Fear & Greed、板塊輪動矩陣、市場新聞、**政策情境族群** |
 | 💼 持倉 / ⭐ 自選 | 停損、漲跌門檻、條件觸發（價位、均線、KD、MACD；**觸發即推播**，收盤後判斷交叉） |
 | 📦 主動式 ETF | 00981A 前十大持股異動監控（MoneyDJ） |
+| 💬 Telegram 查詢 | 在 Telegram 輸入 `2330`、`NVDA`、`台積電` 或 `/q 代號`，回傳網頁「個股分析」同一套內容，附籌碼 / 新聞 / AI 按鈕 |
 | ✈️ 排程推播 | 晨報、盤前（日韓）、台股開盤 / 中盤 / 盤後、外資籌碼、美股盤前 / 開盤 / 中盤 / 收盤、盤中監控、週報 |
 
 ---
@@ -47,7 +49,8 @@ stock_dashboard/
 │   │                           #   訊號追蹤 signal_tracker / pick_review、安全格式化 safe_fmt
 │   ├── data/                   # 外部資料: data_sources (FinMind / yfinance / F&G)、news_sources、
 │   │                           #   event_sources、asia_markets、fundamentals_us、earnings / econ_calendar
-│   ├── notify/                 # notifier — Telegram 送出 (分段 / 重試 / 429) + 所有訊息模板
+│   ├── notify/                 # notifier — Telegram 送出 (分段 / 重試 / 429) + 所有訊息模板;
+│   │                           #   tg_bot — Telegram 互動指令 (/q 2330 …)
 │   ├── analysis/               # 分析引擎: 指標、籌碼、題材、族群、AI 評分、進場評估、回測、policy_regime
 │   ├── screeners/              # 選股器: tw_screener / us_screener / upside / actionable_picks …
 │   ├── alerts/                 # 各類排程警報: index_alerts、pre_market_alert、watchlist_alerts …
@@ -55,12 +58,13 @@ stock_dashboard/
 ├── scripts/
 │   ├── market_open_alert.py    # 排程主入口 (依 market 參數分派)
 │   ├── morning_brief.py        # 08:00 晨報
+│   ├── tg_callback_listener.py # Telegram 機器人常駐程式 (指令 + 推播按鈕)
 │   ├── punctual_slots.json     # 準時觸發時刻表 (單一來源)
 │   ├── setup_cronjob_org.py    # 一鍵註冊 cron-job.org 雲端準時鬧鐘
 │   ├── gh_dispatch.ps1 / register_punctual_tasks.ps1   # 備案: 用 Windows 工作排程器準時觸發
 │   ├── smoke_test_full.py / check_conventions.py / daily_selfcheck.py   # 靜態與健康檢查
 │   └── test_*.py               # 離線測試 (不打網路、不發 TG)
-├── .github/workflows/          # market_open_alert / pre_market / morning_brief / ci_smoke
+├── .github/workflows/          # market_open_alert / pre_market / morning_brief / ci_smoke / tg_bot
 ├── .streamlit/                 # config.toml、secrets.toml.example
 └── requirements.txt
 ```
@@ -218,6 +222,36 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup_cronjob_org.ps
 
 ---
 
+## Telegram 互動查詢
+
+直接在跟機器人的聊天室輸入就能查股票，內容和網頁「🔍 個股分析 + 入場評估」是同一套計算。
+
+| 輸入 | 回覆 |
+|---|---|
+| `2330`、`NVDA`、`台積電`、`$aapl`、`/q 2330` | 個股總覽：價格、入場結論與評分、持倉建議、技術面、外資籌碼、族群比較、相對大盤、基本面、評分依據 |
+| `/chip 2330` | 三大法人近 5 日買賣超、融資融券、借券賣出餘額（台股） |
+| `/news NVDA` | 近期新聞（FinMind / Yahoo，抓不到時用 Google News） |
+| `/deep 2330` | 深度分析：重大訊息、估值、持股變化、K 線形態 |
+| `/ai 2330` | AI 進出場建議（目標價 / 停損 / 出場時機，需要 `GEMINI_API_KEY`） |
+| `/wl`、`/add 2330`、`/del 2330` | 自選股清單（點按鈕直接查）、加入、移出 |
+| `/help` | 使用說明；輸入 `/` 會跳出指令選單 |
+
+**互動**：先回「⏳ 查詢中」，幾秒後同一則訊息變成結果卡片。卡片下方有按鈕：🔄 更新（原地刷新）、🏦 籌碼、📰 新聞、
+🔬 深度分析、🤖 AI 建議、⭐ 加自選、🛡️ 設停損（現價 -8%）、📈 K 線。台股的族群比較要 1~2 分鐘，卡片會先出來，
+算完後自動更新評分。名稱對到多檔時（例如輸入「電子」）會列出候選按鈕讓你選。排程推播上原本的 ⭐ / 🛡️ / 🤖 按鈕也由同一個程式處理。
+
+**運作方式**：`.github/workflows/tg_bot.yml` 在 GitHub Actions 常駐（一輪約 5h45m，開跑時先排好下一輪接力；
+每 3 小時的 schedule 是斷鏈保險）。公開 repo 的 Actions 不收費。交接空檔約 1 分鐘，期間傳的訊息接手後會補回；
+停機超過 2 小時的舊訊息不回。改了機器人程式後，要等目前這輪結束才會換新版（想立刻生效：Actions → Telegram Bot →
+取消正在跑的那一輪）。
+
+**安全**：只回應 `TELEGRAM_CHAT_ID` 這個聊天室，其他人找到這個機器人也查不到東西。想多開放其他聊天室，
+在 Secrets 加 `TG_ALLOWED_CHAT_IDS`（逗號分隔）。機器人的回覆一律靜音。
+
+**第一次啟用**：push 後會自動開始；或 Actions → **Telegram Bot** → Run workflow。
+
+---
+
 ## 政策情境族群：2027 民主黨國會
 
 **背景**：2026-11-03 期中選舉，依 AP / CBS 等初步結果，民主黨拿下**參眾兩院**；2027-01-03 新國會就任，
@@ -289,6 +323,11 @@ python -m unittest discover -s scripts -p test_dashboard_ui.py   # 真實 Stream
 ## 更新紀錄
 
 ### 2026-12-01
+- **Telegram 互動查詢**（新 `radar/notify/tg_bot.py`、`.github/workflows/tg_bot.yml`）：輸入代號 / 名稱 / `/q` 查個股，
+  附籌碼、新聞、深度、AI 按鈕，詳見〈Telegram 互動查詢〉。`tg_callback_listener.py` 原本沒有任何排程在跑，
+  所以推播訊息上的 ⭐ 加自選 / 🛡️ 停損 / 🤖 AI 按鈕按了都沒反應；現在由常駐機器人處理。
+  順便修正：舊版會回應任何人的按鈕、把讀取位置寫進 Google Sheets 的監控狀態（可能蓋掉其他排程同時寫入的狀態），
+  現在只回應自己的聊天室，讀取位置交給 Telegram 保存。
 - **所有推播改成靜音**（`radar/notify/notifier.py`）：訊息照常送達，但手機不響鈴、不震動（包含原本會響的持倉新聞、
   🚨 / 🔴 高優先警報、開盤 / 收盤主推）。想恢復重要警報響鈴：在 workflow 的 `env` 加 `PUSH_SILENT: "0"`，
   或把 `notifier.py` 裡 `PUSH_SILENT` 的預設值 `"1"` 改成 `"0"`。

@@ -1,23 +1,41 @@
+"""Telegram 機器人常駐程式: 處理指令 (/q 2330 …) 與推播訊息上的按鈕。
 
+在 GitHub Actions 由 .github/workflows/tg_bot.yml 常駐 (~5h45m 一輪, 開跑時先排好下一輪接力)。
+指令內容在 radar/notify/tg_bot.py。
+
+  python scripts/tg_callback_listener.py --run-minutes 345   # 常駐 (workflow 用)
+  python scripts/tg_callback_listener.py                     # 本機常駐, Ctrl-C 結束
+  python scripts/tg_callback_listener.py --once              # 處理目前累積的訊息就結束
+  python scripts/tg_callback_listener.py --selftest          # 離線自測
+
+安全: 只回應 TELEGRAM_CHAT_ID (以及 TG_ALLOWED_CHAT_IDS 逗號清單) 的聊天室, 其他人傳訊一律忽略。
+"""
 from __future__ import annotations
 
+import argparse
+import concurrent.futures as cf
+import datetime as dt
+import html as _html
+import json
+import os
 import sys
 import time
 import traceback
 
 import requests
-import html as _html
 
 # 專案根目錄加進 path (讓 scripts/ 底下能 import 上層模組)
-import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from radar.data import data_sources as ds  # noqa: E402
+from radar.notify import tg_bot  # noqa: E402
 
 API_BASE = "https://api.telegram.org/bot{token}/{method}"
-_OFFSET_KEY = "tg_update_offset"
-_STOP_KEY = "stop_loss"
 STOP_PCT = 0.08  # 預設停損 = 現價 -8% (個股常用風控)
+SELF_WORKFLOW = "tg_bot.yml"
+STALE_MSG_SEC = 2 * 3600  # 機器人停機期間累積、超過 2 小時的舊訊息不回 (避免一次湧出一堆過期報價)
+
+_OFFSET = 0  # getUpdates offset; Telegram 端會記住已確認的 update, 不需要另外存
 
 
 # ---------------------------------------------------------------------------
@@ -33,63 +51,95 @@ def _api(method: str, payload: dict, timeout: int = 35) -> dict:
     if not token:
         return {}
     try:
-        r = requests.post(API_BASE.format(token=token, method=method),
-                          data=payload, timeout=timeout)
+        r = requests.post(API_BASE.format(token=token, method=method), data=payload, timeout=timeout)
         return r.json()
     except Exception as e:
-        print(f"[tg_listener] _api {method} fail: {type(e).__name__}: {e}", flush=True)
+        print(f"[tg_listener] _api {method} fail: {type(e).__name__}", flush=True)
         return {}
+
+
+def _allowed_chats() -> set:
+    ids = {str(ds._secret("TELEGRAM_CHAT_ID") or "").strip()}
+    ids |= {x.strip() for x in str(ds._secret("TG_ALLOWED_CHAT_IDS") or "").split(",")}
+    return {i for i in ids if i}
+
+
+def _is_allowed(chat_id) -> bool:
+    return str(chat_id) in _allowed_chats()
 
 
 def _answer(callback_id: str, text: str = "", alert: bool = False) -> None:
     """回 answerCallbackQuery — 一定要呼叫, 否則用戶端轉圈直到逾時."""
     if not callback_id:
         return
-    _api("answerCallbackQuery", {
-        "callback_query_id": callback_id,
-        "text": text[:200],
-        "show_alert": bool(alert),
-    }, timeout=15)
+    _api("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:200],
+                                 "show_alert": bool(alert)}, timeout=15)
 
 
-def _reply(chat_id, text: str) -> None:
-    # BUG FIX (稽核發現): 這個檔案原本有兩個同名 _reply() 定義 (第二個會完全覆蓋
-    # 第一個, 第一個從頭到尾沒被呼叫過 — 跟 entry_evaluator.py 抓到的死碼是同一種
-    # 問題), 已經刪掉那個永遠不會執行的版本, 只留下這個 (原本第二個, 較完整:
-    # fallback 走 API 時有做 html.escape 避免特殊符號讓 Telegram 回 HTTP 400)。
-    try:
-        from radar.notify import notifier
-        notifier.send_message(text, chat_id=chat_id)
-    except Exception:
-        # 退路: 直接打 API，但使用 html.escape 防止包含特殊符號導致 HTTP 400 錯誤
-        safe_text = _html.escape(text[:4000], quote=False)
-        _api("sendMessage", {"chat_id": chat_id, "text": safe_text})
+def _payload(chat_id, text: str, markup=None) -> dict:
+    # 不在這裡截斷: 截在 HTML 標籤中間會整封 400。各訊息的內容長度由 tg_bot 的格式化函式控制。
+    p = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+         "disable_web_page_preview": True, "disable_notification": True}
+    if markup:
+        p["reply_markup"] = json.dumps(markup)
+    return p
 
 
-
-    
-def _load_offset() -> int:
-    try:
-        from radar.core import watchlist_store
-        st = watchlist_store.load_monitor_state() or {}
-        return int(st.get(_OFFSET_KEY, 0) or 0)
-    except Exception:
-        return 0
+def _plain(text: str) -> str:
+    import re
+    return _html.unescape(re.sub(r"</?[a-zA-Z][^>]*>", "", text))
 
 
-def _save_offset(offset: int) -> None:
-    try:
-        from radar.core import watchlist_store
-        st = watchlist_store.load_monitor_state() or {}
-        st[_OFFSET_KEY] = int(offset)
-        watchlist_store.save_monitor_state(st)
-    except Exception as e:
-        print(f"[tg_listener] save offset fail (non-fatal): {e}", flush=True)
+def send(chat_id, text: str, markup=None):
+    """送出訊息, 回 message_id (失敗回 None)。HTML 解析失敗時退回純文字。"""
+    r = _api("sendMessage", _payload(chat_id, text, markup), timeout=20)
+    if not r.get("ok") and "parse" in str(r.get("description", "")).lower():
+        p = _payload(chat_id, _plain(text)[:4096], markup)
+        p.pop("parse_mode")
+        r = _api("sendMessage", p, timeout=20)
+    if not r.get("ok"):
+        print(f"[tg_listener] sendMessage fail: {str(r.get('description'))[:160]}", flush=True)
+        return None
+    return (r.get("result") or {}).get("message_id")
+
+
+def edit(chat_id, message_id, text: str, markup=None) -> bool:
+    p = _payload(chat_id, text, markup)
+    p.pop("disable_notification")
+    p["message_id"] = message_id
+    r = _api("editMessageText", p, timeout=20)
+    if r.get("ok") or "not modified" in str(r.get("description", "")):
+        return True
+    if "parse" in str(r.get("description", "")).lower():
+        p["text"] = _plain(text)[:4096]
+        p.pop("parse_mode")
+        if _api("editMessageText", p, timeout=20).get("ok"):
+            return True
+    print(f"[tg_listener] editMessageText fail: {str(r.get('description'))[:160]}", flush=True)
+    return False
+
+
+def typing(chat_id) -> None:
+    _api("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=10)
+
+
+def _reply(chat_id, text: str, markup=None) -> None:
+    send(chat_id, text, markup)
+
+
+def set_commands() -> None:
+    """讓 Telegram 輸入框打 "/" 時跳出指令選單。"""
+    cmds = [{"command": c, "description": d} for c, d in tg_bot.BOT_COMMANDS]
+    r = _api("setMyCommands", {"commands": json.dumps(cmds, ensure_ascii=False)}, timeout=15)
+    print(f"[tg_listener] setMyCommands ok={r.get('ok')}", flush=True)
 
 
 # ---------------------------------------------------------------------------
 # callback_data 解析
 # ---------------------------------------------------------------------------
+ACTIONS = ("wl", "ai", "sl", "qt", "ch", "nw", "dp")
+
+
 def parse_callback(data: str):
     """'wl:TW:2330' -> ('wl','TW','2330'); 'wl:2330' -> ('wl','TW'/'US' 推斷,'2330').
 
@@ -99,7 +149,7 @@ def parse_callback(data: str):
         return None
     parts = data.split(":")
     action = parts[0].strip().lower()
-    if action not in ("wl", "ai", "sl"):
+    if action not in ACTIONS:
         return None
     if len(parts) >= 3:
         market = parts[1].strip().upper() or "TW"
@@ -118,10 +168,11 @@ def parse_callback(data: str):
 def _handle_wl(market: str, sid: str):
     try:
         from radar.core import watchlist_store
-        ok = watchlist_store.add_to_watchlist(sid, market=market)
+        name = tg_bot.tw_name(sid) if market == "TW" else ""
+        ok = watchlist_store.add_to_watchlist(sid, name=name, market=market)
         if ok:
             return f"✅ {sid} 已加入自選", None
-        return f"⚠️ {sid} 加入失敗 (可能自選已滿)", None
+        return f"⚠️ {sid} 加入失敗 (可能已在自選或自選已滿)", None
     except Exception as e:
         print(f"[tg_listener] wl {sid} err: {e}", flush=True)
         return "⚠️ 加自選失敗", None
@@ -150,14 +201,10 @@ def _handle_sl(market: str, sid: str):
     if not price:
         return "⚠️ 抓不到現價, 無法設停損", None
     stop = round(price * (1 - STOP_PCT), 2)
-    # Bug fix (2026-09): 原本存進 monitor_state["stop_loss"][sid] (頂層 key),
-    # 但真正做跌破監控的 holdings_tracker.check_stop_loss_breaches() 讀的是
-    # monitor_state["holdings_tracker"]["stop_loss"][sid], 而且欄位名也不同
-    # (它要的是 "stop_loss" 而非 "stop")。全 repo 沒有任何地方讀頂層那個 key →
-    # 使用者在 TG 按了「設停損」、收到確認訊息, 之後真的跌破卻永遠不會有警報。
-    # 改成寫進 holdings_tracker 讀得到的位置, 並補上它需要的欄位。
+    # 寫進 holdings_tracker.check_stop_loss_breaches() 讀得到的位置 (monitor_state["holdings_tracker"]["stop_loss"])
     try:
-        from radar.core import watchlist_store; from radar.core import clock as _clock
+        from radar.core import watchlist_store
+        from radar.core import clock as _clock
         st = watchlist_store.load_monitor_state() or {}
         tracker = st.setdefault("holdings_tracker", {})
         sl_map = tracker.setdefault("stop_loss", {})
@@ -167,21 +214,18 @@ def _handle_sl(market: str, sid: str):
             # holdings_tracker 讀的欄位
             "stop_loss": stop,
             "name": _prev.get("name", ""),
-            "set_date": _clock.tpe_today_str(),  # 與 holdings_tracker 同基準 (#16)
-            # Bug fix (2026-09-07): holdings_tracker.check_stop_loss_breaches() 的
-            # 一日一次去重完全靠這兩個欄位, 而 update_stop_loss_state() 有特地保留它們。
-            # 這條 TG 按鈕路徑漏抄 -> 使用者在收到停損警報後按「設停損」, fired 紀錄被
-            # 抹掉, 同一天下一班 cron 會再推一次一模一樣的警報。
+            "set_date": _clock.tpe_today_str(),
+            # 一日一次去重靠這兩個欄位, 要保留, 否則同一天會重推停損警報
             "fired_date": _prev.get("fired_date", ""),
             "near_stop_fired_date": _prev.get("near_stop_fired_date", ""),
-            # 保留原本的診斷欄位, 不影響讀取端
+            # 診斷欄位
             "market": market, "ref_price": price, "stop": stop, "pct": STOP_PCT,
             "ts": _clock.utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source": "tg_button",
         }
         tracker["stop_loss"] = sl_map
         st["holdings_tracker"] = tracker
-        watchlist_store.save_monitor_state(st)
+        watchlist_store.save_monitor_state(st, immediate=True)
     except Exception as e:
         print(f"[tg_listener] sl save {sid} err: {e}", flush=True)
         return "⚠️ 停損儲存失敗", None
@@ -193,130 +237,239 @@ def _handle_sl(market: str, sid: str):
     return f"🛡️ {sid} 停損設於 {stp}", follow
 
 
-def _handle_ai(market: str, sid: str):
-    """跑深度分析 + (有 key 時) Gemini 觀點, 回一則完整訊息."""
+# ---------------------------------------------------------------------------
+# 指令與按鈕
+# ---------------------------------------------------------------------------
+def _name(market: str, sid: str) -> str:
+    return tg_bot.tw_name(sid) if market == "TW" else ""
+
+
+def do_quote(chat_id, market: str, sid: str, name: str = "", message_id=None, force: bool = False) -> None:
+    """查詢卡片: 先送「查詢中…」再原地更新成結果 (message_id 有給 = 直接更新那則)。"""
+    head = tg_bot.title_line(market, sid, name)
+    if message_id:
+        edit(chat_id, message_id, f"{head}\n⏳ 重新整理中…")
+    else:
+        message_id = send(chat_id, f"{head}\n⏳ 查詢中… (約 5~10 秒)")
+    typing(chat_id)
+    d = tg_bot.get_data(market, sid, force=force)
+    text = tg_bot.fmt_quote(market, sid, d)
+    kb = tg_bot.quote_keyboard(market, sid) if (d.get("snap") or {}).get("current") is not None else None
+    if not (message_id and edit(chat_id, message_id, text, kb)):
+        message_id = send(chat_id, text, kb)
+    if kb and message_id and not d.get("peers_done"):
+        # 用獨立執行緒等, 不佔用處理訊息的 worker
+        import threading
+        threading.Thread(target=_safe, args=(_refresh_when_peers_done, (chat_id, message_id, market, sid)),
+                         daemon=True).start()
+
+
+PEERS_FOLLOWUP_SEC = 180
+
+
+def _refresh_when_peers_done(args) -> None:
+    """族群比較在背景算完後, 把同一張卡片原地更新 (評分會把族群算進去)。"""
+    chat_id, message_id, market, sid = args
+    deadline = time.time() + PEERS_FOLLOWUP_SEC
+    while time.time() < deadline:
+        d = tg_bot._CACHE.get((market, sid)) or {}
+        if d.get("peers_done"):
+            edit(chat_id, message_id, tg_bot.fmt_quote(market, sid, d), tg_bot.quote_keyboard(market, sid))
+            return
+        time.sleep(2)
+
+
+def _slow(chat_id, market: str, sid: str, label: str, fn) -> None:
+    """跑比較久的查詢: 先送「處理中」, 完成後原地換成結果。"""
+    mid = send(chat_id, f"{tg_bot.title_line(market, sid, _name(market, sid))}\n⏳ {label}中…")
+    typing(chat_id)
     try:
-        from radar.analysis import stock_deep_analyzer as sda
-        deep = sda.get_deep_analysis(sid, market=market)
-        context = sda.fmt_deep_analysis_for_prompt(deep) or "（無足夠深度資料）"
+        text = fn()
     except Exception as e:
-        print(f"[tg_listener] ai deep {sid} err: {e}", flush=True)
-        context = "（深度分析抓取失敗）"
-
-    ai_text = ""
-    try:
-        from radar.analysis import ai_analyzer
-        if ai_analyzer.gemini_available():
-            ai_text = _gemini_quick(ai_analyzer, sid, market, context)
-    except Exception as e:
-        print(f"[tg_listener] ai gemini {sid} err: {e}", flush=True)
-
-    if not ai_text:
-        ai_text = "（無 GEMINI key 或 AI 暫時無回應）\n\n" + context
-
-    try:
-        from radar.notify import notifier
-        msg = notifier.fmt_ai_analysis(sid, "", ai_text)
-    except Exception:
-        msg = f"🤖 {sid} AI 分析\n{ai_text}"
-    return f"🤖 {sid} 分析完成, 已送出", msg
+        print(f"[tg_listener] {label} {sid} crash: {e}\n{traceback.format_exc()}", flush=True)
+        text = f"⚠️ {sid} {label}失敗, 請稍後再試"
+    if not (mid and edit(chat_id, mid, text)):
+        send(chat_id, text)
 
 
-def _gemini_quick(ai_analyzer, sid: str, market: str, context: str) -> str:
-    """用 ai_analyzer 既有的 genai 設定跑一段單股快速分析."""
-    try:
-        import google.generativeai as genai
-        genai.configure(api_key=ai_analyzer.get_gemini_key())
-        prompt = (
-            f"你是台/美股短線交易顧問。針對 {market} 股 {sid}, 根據以下資料給"
-            f"3-5 句精簡觀點 (本業亮點 / 風險 / 進場與風控建議)，用繁體中文，不要 markdown 標題:\n\n"
-            f"{context}"
-        )
-        m = genai.GenerativeModel(ai_analyzer.DEFAULT_MODEL)
-        resp = m.generate_content(
-            prompt,
-            safety_settings=ai_analyzer.get_safety_settings(),
-            generation_config={"temperature": 0.4, "max_output_tokens": 600 + 4096},
-        )
-        return (getattr(resp, "text", "") or "").strip()
-    except Exception as e:
-        print(f"[tg_listener] gemini_quick {sid} err: {e}", flush=True)
-        return ""
+def run_action(chat_id, action: str, market: str, sid: str) -> None:
+    name = _name(market, sid)
+    if action == "ch":
+        _slow(chat_id, market, sid, "籌碼查詢", lambda: tg_bot.fmt_chips(sid, name))
+    elif action == "nw":
+        _slow(chat_id, market, sid, "新聞查詢", lambda: tg_bot.fmt_news(market, sid, name))
+    elif action == "dp":
+        _slow(chat_id, market, sid, "深度分析", lambda: tg_bot.fmt_deep(market, sid, name))
+    elif action == "ai":
+        _slow(chat_id, market, sid, "AI 分析", lambda: tg_bot.fmt_ai(market, sid))
 
 
-_DISPATCH = {"wl": _handle_wl, "sl": _handle_sl, "ai": _handle_ai}
+def handle_message(msg: dict) -> None:
+    chat_id = ((msg.get("chat") or {}).get("id"))
+    text = (msg.get("text") or "").strip()
+    if not chat_id or not text:
+        return
+    if not _is_allowed(chat_id):
+        print(f"[tg_listener] 忽略未授權聊天室的訊息 (chat {chat_id})", flush=True)
+        return
+    if time.time() - int(msg.get("date") or 0) > STALE_MSG_SEC:
+        print("[tg_listener] 略過停機期間的舊訊息", flush=True)
+        return
+    parsed = tg_bot.parse_command(text)
+    if not parsed:
+        send(chat_id, "輸入股票代號或名稱就能查詢, 例如 <code>2330</code>、<code>NVDA</code>、"
+                      "<code>台積電</code>。完整說明: /help")
+        return
+    cmd, arg = parsed
+    if cmd == "help":
+        send(chat_id, tg_bot.HELP_TEXT)
+        return
+    if cmd == "unknown":
+        send(chat_id, f"沒有 /{tg_bot.esc(arg)} 這個指令。可用指令: /help")
+        return
+    if cmd == "wl":
+        text, kb = tg_bot.fmt_watchlist()
+        send(chat_id, text, kb)
+        return
+    r = tg_bot.resolve(arg)
+    if r.get("error"):
+        send(chat_id, "⚠️ " + r["error"])
+        return
+    if r.get("candidates"):
+        send(chat_id, f"「{tg_bot.esc(arg)}」對到好幾檔, 選一個:", tg_bot.candidates_keyboard(r["candidates"]))
+        return
+    market, sid, name = r["market"], r["sid"], r.get("name") or ""
+    if cmd == "q":
+        do_quote(chat_id, market, sid, name)
+    elif cmd == "add":
+        toast, _ = _handle_wl(market, sid)
+        send(chat_id, toast)
+    elif cmd == "del":
+        from radar.core import watchlist_store
+        ok = watchlist_store.remove_from_watchlist(sid)
+        send(chat_id, f"🗑️ {sid} 已移出自選" if ok else f"⚠️ {sid} 不在自選裡")
+    else:
+        run_action(chat_id, {"chip": "ch", "news": "nw", "deep": "dp", "ai": "ai"}[cmd], market, sid)
 
 
 def handle_callback(cq: dict) -> None:
     """處理單個 callback_query dict (來自 getUpdates)."""
     cid = cq.get("id")
     data = cq.get("data") or ""
-    chat_id = (((cq.get("message") or {}).get("chat") or {}).get("id"))
+    message = cq.get("message") or {}
+    chat_id = (message.get("chat") or {}).get("id")
+    if not _is_allowed(chat_id):
+        _answer(cid, "⚠️ 沒有使用權限")
+        return
     parsed = parse_callback(data)
     if not parsed:
         _answer(cid, "⚠️ 無法辨識的動作")
         return
     action, market, sid = parsed
-    # ai 較慢 — 先回 toast 讓轉圈停掉, 再做事
-    if action == "ai":
-        _answer(cid, f"🤖 {sid} 分析中…")
     try:
-        toast, follow = _DISPATCH[action](market, sid)
+        if action in ("wl", "sl"):
+            toast, follow = (_handle_wl if action == "wl" else _handle_sl)(market, sid)
+            _answer(cid, toast)
+            if follow:
+                send(chat_id, follow)
+        elif action == "qt":
+            _answer(cid, f"🔄 {sid} 更新中…")
+            # 從報價卡按「更新」→ 原地更新; 從其他訊息 (自選清單 / 候選名單) 按 → 送新卡片
+            rows = (message.get("reply_markup") or {}).get("inline_keyboard") or []
+            from_card = any(str(b.get("callback_data", "")).startswith("dp:") for row in rows for b in row)
+            do_quote(chat_id, market, sid, _name(market, sid),
+                     message_id=message.get("message_id") if from_card else None, force=from_card)
+        else:
+            _answer(cid, "⏳ 處理中…")
+            run_action(chat_id, action, market, sid)
     except Exception as e:
         print(f"[tg_listener] handler {action} {sid} crash: {e}\n{traceback.format_exc()}", flush=True)
-        toast, follow = "⚠️ 處理失敗", None
-    if action != "ai":
-        _answer(cid, toast)
-    if follow:
-        _reply(chat_id, follow)
+        _answer(cid, "⚠️ 處理失敗")
 
 
 # ---------------------------------------------------------------------------
 # 主迴圈
 # ---------------------------------------------------------------------------
-def drain_once(timeout: int = 0) -> int:
-    """抓一批 updates 並處理, 回傳處理的 callback 數量."""
-    offset = _load_offset()
-    resp = _api("getUpdates", {
-        "offset": offset, "timeout": timeout,
-        "allowed_updates": '["callback_query"]',
-    }, timeout=timeout + 20)
+_POOL = cf.ThreadPoolExecutor(max_workers=3)  # 慢的查詢 (族群 / AI) 不擋住其他訊息
+
+
+def _safe(fn, arg) -> None:
+    try:
+        fn(arg)
+    except Exception as e:
+        print(f"[tg_listener] {fn.__name__} crash: {e}\n{traceback.format_exc()}", flush=True)
+
+
+def drain_once(timeout: int = 0, pool: cf.Executor = None) -> int:
+    """抓一批 updates 交給 pool 處理, 回傳數量。pool=None 時同步處理 (測試 / --once)。"""
+    global _OFFSET
+    resp = _api("getUpdates", {"offset": _OFFSET, "timeout": timeout,
+                               "allowed_updates": '["message","callback_query"]'}, timeout=timeout + 20)
     if not resp or not resp.get("ok"):
+        if resp.get("error_code") == 409:
+            print("[tg_listener] 另一個程式正在讀取這個 bot (409 Conflict), 稍後重試", flush=True)
+            time.sleep(10)
         return 0
-    updates = resp.get("result") or []
     n = 0
-    max_uid = offset
-    for up in updates:
-        uid = up.get("update_id", 0)
-        max_uid = max(max_uid, uid)
-        cq = up.get("callback_query")
-        if cq:
-            handle_callback(cq)
-            n += 1
-    if updates:
-        _save_offset(max_uid + 1)  # +1 = ack, 下次不再收這些
+    for up in resp.get("result") or []:
+        _OFFSET = max(_OFFSET, int(up.get("update_id", 0)) + 1)
+        for key, fn in (("message", handle_message), ("callback_query", handle_callback)):
+            if up.get(key):
+                n += 1
+                if pool is None:
+                    _safe(fn, up[key])
+                else:
+                    pool.submit(_safe, fn, up[key])
     return n
 
 
-def main_loop() -> None:
+def _confirm_offset() -> None:
+    """結束前確認已處理的 update, 下一輪不會重複處理。"""
+    if _OFFSET:
+        _api("getUpdates", {"offset": _OFFSET, "timeout": 0, "limit": 1}, timeout=20)
+
+
+def _chain_next(run_minutes: int) -> None:
+    repo, token = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_TOKEN")
+    if not (repo and token):
+        return
+    from punctual_scheduler import dispatch
+    ok, info = dispatch(repo, token, SELF_WORKFLOW, os.environ.get("GITHUB_REF_NAME") or "main",
+                        {"reason": "chain"})
+    print(f"[tg_listener] 排下一輪接力: ok={ok} {info}", flush=True)
+
+
+def main_loop(run_minutes: int = 0, chain: bool = False) -> None:
     if not _token():
         print("[tg_listener] 缺 TELEGRAM_BOT_TOKEN, 結束。", flush=True)
         return
-    print("[tg_listener] 啟動 long-poll getUpdates… (Ctrl-C 結束)", flush=True)
+    if not _allowed_chats():
+        print("[tg_listener] 缺 TELEGRAM_CHAT_ID (只回應這個聊天室), 結束。", flush=True)
+        return
+    if chain:
+        _chain_next(run_minutes)
+    set_commands()
+    deadline = time.time() + run_minutes * 60 if run_minutes else None
+    print(f"[tg_listener] 啟動 long-poll" + (f", 本輪 {run_minutes} 分鐘" if run_minutes else " (Ctrl-C 結束)"),
+          flush=True)
     backoff = 1
-    while True:
-        try:
-            got = drain_once(timeout=30)  # long-poll 30s
-            if got:
-                print(f"[tg_listener] 處理 {got} 個 callback", flush=True)
-            backoff = 1
-        except KeyboardInterrupt:
-            print("\n[tg_listener] 收到中斷, 結束。", flush=True)
-            return
-        except Exception as e:
-            print(f"[tg_listener] loop err: {e}; {backoff}s 後重試", flush=True)
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 60)
+    try:
+        while deadline is None or time.time() < deadline:
+            try:
+                left = (deadline - time.time()) if deadline else 30
+                got = drain_once(timeout=int(max(1, min(30, left))), pool=_POOL)
+                if got:
+                    print(f"[tg_listener] 收到 {got} 個訊息 / 按鈕", flush=True)
+                backoff = 1
+            except Exception as e:
+                print(f"[tg_listener] loop err: {e}; {backoff}s 後重試", flush=True)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+    except KeyboardInterrupt:
+        print("\n[tg_listener] 收到中斷", flush=True)
+    _confirm_offset()
+    _POOL.shutdown(wait=True)
+    print("[tg_listener] 本輪結束", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +480,7 @@ def _selftest() -> int:
         "wl:TW:2330": ("wl", "TW", "2330"),
         "ai:US:AAPL": ("ai", "US", "AAPL"),
         "sl:TW:0050": ("sl", "TW", "0050"),
+        "qt:US:NVDA": ("qt", "US", "NVDA"),
         "wl:2330":    ("wl", "TW", "2330"),   # 舊格式, 純數字 → TW
         "ai:AAPL":    ("ai", "US", "AAPL"),   # 舊格式, 非數字 → US
         "tv:2330":    None,                    # url action 不該被當 callback
@@ -340,16 +494,21 @@ def _selftest() -> int:
         print(f"  {'OK ' if ok else 'FAIL'} parse_callback({data!r}) = {got} (expect {expect})")
         if not ok:
             fails += 1
-    assert set(_DISPATCH) == {"wl", "ai", "sl"}, "dispatch keys 不齊"
     print(f"[selftest] {'PASS' if fails == 0 else f'{fails} FAIL'}")
     return fails
 
 
 if __name__ == "__main__":
-    arg = sys.argv[1] if len(sys.argv) > 1 else ""
-    if arg == "--selftest":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--run-minutes", type=int, default=0, help="跑多久就結束 (0 = 一直跑)")
+    ap.add_argument("--chain", action="store_true", help="開跑時先觸發下一輪 (GitHub Actions 接力)")
+    args = ap.parse_args()
+    if args.selftest:
         sys.exit(1 if _selftest() else 0)
-    elif arg == "--once":
-        print(f"[tg_listener] drain once → 處理 {drain_once(timeout=0)} 個 callback", flush=True)
+    elif args.once:
+        print(f"[tg_listener] 處理 {drain_once(timeout=0)} 個訊息", flush=True)
+        _confirm_offset()
     else:
-        main_loop()
+        main_loop(args.run_minutes, chain=args.chain)
