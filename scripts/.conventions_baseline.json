@@ -2,7 +2,7 @@
   "counts": {
     "claim_rollback": 7,
     "cron_coverage": 0,
-    "orphan_keys": 69
+    "orphan_keys": 70
   },
   "items": {
     "claim_rollback": [
@@ -66,6 +66,7 @@
       "slot  @ radar/core/schedule_guard.py:176",
       "slots  @ radar/core/schedule_guard.py:174",
       "source_link  @ radar/data/event_sources.py:146",
+      "sources  @ radar/notify/tg_bot.py:639",
       "spot_price  @ radar/alerts/tx_futures_alert.py:201",
       "stock_no  @ radar/alerts/ipo_calendar_alert.py:115",
       "stop_loss_advice  @ radar/analysis/daily_outlook_advisor.py:317",

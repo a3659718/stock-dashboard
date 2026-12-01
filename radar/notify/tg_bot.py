@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import concurrent.futures as cf
 import datetime as dt
 import html
 import re
@@ -119,6 +120,21 @@ def tw_name(sid: str) -> str:
     return ""
 
 
+_US_SUFFIX = re.compile(r"[,.]?\s+(Inc|Incorporated|Corp|Corporation|Co|Company|Ltd|Limited|plc|PLC|Holdings|"
+                        r"Group|N\.V|S\.A|AG|SE|Class [A-C])\.?$", re.I)
+
+
+def us_short_name(long_name) -> str:
+    """'NVIDIA Corporation' → 'NVIDIA'; 'Apple Inc.' → 'Apple'。"""
+    n = str(long_name or "").strip()
+    for _ in range(3):
+        n2 = _US_SUFFIX.sub("", n).strip(" ,.")
+        if n2 == n:
+            break
+        n = n2
+    return n
+
+
 def resolve(arg: str) -> Dict:
     """把使用者輸入轉成 {market, sid, name}; 名稱對到多檔時回 {candidates: [(sid, name), ...]};
     看不懂回 {error: ...}。"""
@@ -166,7 +182,66 @@ def _peers_worker(market: str, sid: str) -> None:
         if c is not None:
             c["peers"] = peers or {}
             c["peers_done"] = True
+            c["peers_ts"] = time.time()
             c["verdict"] = ee._verdict(c["snap"], c["peers"], c["rs"], c["fund"])
+
+
+_FUND_CACHE: Dict[Tuple[str, str], Tuple[float, Dict]] = {}
+FUND_TTL_SEC = 6 * 3600
+
+
+def get_fundamentals(market: str, sid: str) -> Dict:
+    from radar.analysis import entry_evaluator as ee
+    hit = _FUND_CACHE.get((market, sid))
+    if hit and time.time() - hit[0] < FUND_TTL_SEC:
+        return hit[1]
+    fund = ee._fundamentals(sid, market) or {}
+    if market == "US":
+        try:  # 公司名稱 (同一份 yfinance 資料, 已快取 1 小時, 不會多打一次)
+            from radar.data import fundamentals_us as fu
+            fund["long_name"] = (fu.fetch_us_fundamentals(sid) or {}).get("longName")
+        except Exception as e:
+            print(f"[tg_bot] us name {sid} fail: {e}", flush=True)
+    if any(v not in (None, "—") for v in fund.values()):  # 全空 (資料源失敗) 不快取, 下次再試
+        _FUND_CACHE[(market, sid)] = (time.time(), fund)
+    return fund
+
+
+def prewarm() -> None:
+    """機器人啟動時先載入名稱對照表與大盤資料, 第一個查詢不用等。"""
+    t = time.time()
+    try:
+        from radar.data import data_sources as ds
+        _tw_info()
+        for sym in ("^TWII", "^GSPC"):
+            ds.fetch_yf_history(sym, period="10d", interval="1d")
+    except Exception as e:
+        print(f"[tg_bot] prewarm fail: {e}", flush=True)
+    print(f"[tg_bot] prewarm {time.time() - t:.1f}s", flush=True)
+    threading.Thread(target=_prewarm_watchlist, daemon=True).start()
+
+
+def _prewarm_watchlist() -> None:
+    """背景先抓自選股的基本面 (快取 6 小時) → 查自選股時只剩價格要即時抓。"""
+    t = time.time()
+    try:
+        from radar.core import watchlist_store
+        items = watchlist_store.load_watchlist() or []
+    except Exception as e:
+        print(f"[tg_bot] prewarm watchlist fail: {e}", flush=True)
+        return
+    n = 0
+    for it in items[:40]:
+        sid = str(it.get("stock_id", "")).strip().upper()
+        if not sid:
+            continue
+        mkt = str(it.get("market") or ("TW" if sid[:1].isdigit() else "US")).upper()
+        try:
+            get_fundamentals(mkt, sid)
+            n += 1
+        except Exception as e:
+            print(f"[tg_bot] prewarm {sid} fail: {e}", flush=True)
+    print(f"[tg_bot] 自選股基本面預載 {n} 檔, {time.time() - t:.0f}s", flush=True)
 
 
 def get_data(market: str, sid: str, force: bool = False, peers_wait: Optional[float] = None) -> Dict:
@@ -177,23 +252,44 @@ def get_data(market: str, sid: str, force: bool = False, peers_wait: Optional[fl
         c = _CACHE.get(key)
         if c and not force and time.time() - c["ts"] < CACHE_TTL_SEC:
             return c
-    snap = ee._stock_snapshot(sid, market)
-    try:
-        snap = ee._enrich_chip_signal(snap, sid, market)
-    except Exception as e:
-        print(f"[tg_bot] chip enrich {sid} fail: {e}", flush=True)
-    rs = ee._market_rs(snap, market)
-    try:
-        fund = ee._fundamentals(sid, market) or {}
-    except Exception as e:
-        print(f"[tg_bot] fundamentals {sid} fail: {e}", flush=True)
-        fund = {}
+    prev = c
+    # 速度 (2026-12-01): 價格 / 外資籌碼 / 相對大盤 / 基本面 彼此獨立 → 平行抓, 總時間 ≈ 最慢的那一項
+    # (原本依序抓, 是各項相加)。基本面一天內幾乎不變 → 另外快取 6 小時。
+    t0 = time.time()
+    timings: Dict[str, float] = {}
+
+    def _timed(label, fn, default):
+        t = time.time()
+        try:
+            return fn()
+        except Exception as e:
+            print(f"[tg_bot] {label} {sid} fail: {e}", flush=True)
+            return default
+        finally:
+            timings[label] = round(time.time() - t, 1)
+
+    def _chip_only():
+        return ee._enrich_chip_signal({}, sid, market) or {}
+
+    with cf.ThreadPoolExecutor(max_workers=4) as ex:
+        f_snap = ex.submit(_timed, "price", lambda: ee._stock_snapshot(sid, market), {})
+        f_chip = ex.submit(_timed, "chip", _chip_only, {})
+        f_rs = ex.submit(_timed, "rs", lambda: ee._market_rs({"symbol": sid}, market), None)
+        f_fund = ex.submit(_timed, "fund", lambda: get_fundamentals(market, sid), {})
+        snap = dict(f_snap.result() or {})
+        snap.update(f_chip.result() or {})
+        rs, fund = f_rs.result(), f_fund.result() or {}
+    print(f"[tg_bot] {sid} 資料 {time.time() - t0:.1f}s {timings}", flush=True)
     c = {"snap": snap, "fund": fund, "rs": rs, "peers": {}, "peers_done": False,
-         "name": tw_name(sid) if market == "TW" else "", "ts": time.time()}
-    c["verdict"] = ee._verdict(snap, {}, rs, fund)
+         "name": tw_name(sid) if market == "TW" else us_short_name(fund.get("long_name")),
+         "ts": time.time()}
+    # 按「更新」時, 10 分鐘內算好的族群比較直接沿用 (台股重算要 1~2 分鐘)
+    if prev and prev.get("peers_done") and time.time() - prev.get("peers_ts", 0) < 600:
+        c.update(peers=prev["peers"], peers_done=True, peers_ts=prev["peers_ts"])
+    c["verdict"] = ee._verdict(snap, c["peers"], rs, fund)
     with _CACHE_LOCK:
         _CACHE[key] = c
-        start = key not in _PEERS_RUNNING
+        start = not c["peers_done"] and key not in _PEERS_RUNNING
         if start:
             _PEERS_RUNNING.add(key)
     if start:
@@ -434,39 +530,165 @@ def _google_news(query: str, lang: str, max_n: int) -> List[Dict]:
     return out[:max_n]
 
 
-def fetch_news(market: str, sid: str, name: str = "", max_n: int = 8) -> List[Dict]:
+def _fetch_raw_news(market: str, sid: str, name: str) -> List[Dict]:
+    """FinMind / Yahoo 與 Google News 都抓, 合併後再去重 (多一個來源 = 多家報導的事件看得出來)。"""
     items: List[Dict] = []
     try:
         from radar.analysis import stock_catalyst as sc
-        items = sc.fetch_news_for_stock(sid, market=market, max_items=max_n, days=14) or []
-        items = [{"title": i.get("title", ""), "link": i.get("link", ""), "source": i.get("source", ""),
-                  "date": str(i.get("date", ""))[5:10].replace("-", "/")} for i in items if i.get("title")]
+        for i in sc.fetch_news_for_stock(sid, market=market, max_items=15, days=14) or []:
+            if not i.get("title"):
+                continue
+            ts = 0.0
+            try:
+                ts = dt.datetime.strptime(str(i.get("date", ""))[:10], "%Y-%m-%d").timestamp()
+            except Exception as e:
+                print(f"[tg_bot] news date {sid}: {e}", flush=True)
+            items.append({"title": i["title"], "link": i.get("link", ""), "source": i.get("source", ""),
+                          "date": str(i.get("date", ""))[5:10].replace("-", "/"), "ts": ts})
     except Exception as e:
         print(f"[tg_bot] news {sid} fail: {e}", flush=True)
-    if not items:  # Yahoo 新聞常常掛掉 → Google News 備援
-        try:
-            if market == "TW":
-                items = _google_news(f"{name or sid} 股票 when:14d" if name else f"{sid} 股票 when:14d", "zh", max_n)
-            else:
-                items = _google_news(f"{sid} stock when:14d", "en", max_n) or _google_news(sid, "en", max_n)
-        except Exception as e:
-            print(f"[tg_bot] google news {sid} fail: {e}", flush=True)
-    return items[:max_n]
+    try:
+        if market == "TW":
+            items += _google_news(f"{name or sid} when:14d", "zh", 30)
+        else:
+            q = f'"{name}" OR {sid} stock when:14d' if name else f"{sid} stock when:14d"
+            items += _google_news(q, "en", 30) or _google_news(sid, "en", 30)
+    except Exception as e:
+        print(f"[tg_bot] google news {sid} fail: {e}", flush=True)
+    return items
+
+
+# 沒有實質資訊的內容: 節目 / 影音 / 直播 / 論壇閒聊 / 盤勢流水帳 / 個股列表型文章
+_NOISE = re.compile(
+    r"EP\.?\s?\d|會客室|podcast|直播|影音|影片|線上看|\blive\b|video|watch:|開箱|懶人包|"
+    r"ptt|dcard|鄉民|網友|股板|聊天|討論區|爆料同學會|reddit|stocktwits|"
+    r"盤前分析|盤後分析|台股盤[前後]|盤[前後]】|早盤|午盤|今日盤勢|台股盤勢|大盤盤勢|收盤快訊|股市快報|"
+    r"排行榜|top ?\d+|熱門股|強勢股|人氣股|概念股一覽|焦點股|個股動態|"
+    r"stocks to (buy|watch)|stocks that|(\d+|several|these) stocks|stocks? (are )?moving|movers|"
+    r"個股概覽|基本資料|"
+    # 基金申報 13F 流水帳 (MarketBeat 一天幾十則 "Shares Sold by XYZ Wealth LLC")
+    r"(shares|stake|position|holdings) (sold|bought|acquired|purchased|lowered|raised|trimmed|cut|boosted) by|"
+    r"(sold|bought|acquired|purchased) by .{0,60}\b(llc|lp|ltd|inc|co|n\.a)\b|"
+    r"(boosts|raises|lowers|trims|reduces|cuts|increases|decreases|lifts|grows|sells|buys|acquires) "
+    r"(its |her |his )?(stake|position|holdings)|"
+    r"\d[\d,]* shares of|net etf (buying|selling)|"
+    # 報價頁 / 選擇權合約頁 / 價格預測農場文 / 教學推廣文
+    r"stock price, news, quote|quote & history|\b[a-z]{1,5}\d{6}[cp]\d{8}\b|price prediction|"
+    r"price target prediction|forecast \d{4}|ways .{0,40} can be used|how to (buy|trade)|"
+    r"should you (sell|buy|hold)|time to (sell|buy)\?", re.I)
+_PUNCT = re.compile(r"[\s\W_]+", re.U)
+_EN_STOP = set("a an the and or of to in on for with at by from as is are was be it its this that after "
+               "before over into than vs why how what who will says said say report reports stock stocks "
+               "shares share inc corp company today new".split())
+
+
+def clean_title(t: str) -> str:
+    """去掉標題尾巴的網站欄目 ('… | 全球財經| 全球'、'… - 新聞')。"""
+    t = re.sub(r"\s*-\s*(新聞|news)\s*$", "", t.strip(), flags=re.I)
+    head = re.split(r"\s*[|｜]\s*", t)[0].strip()
+    return head if len(head) >= 12 else t
+
+
+def _tokens(title: str, market: str, drop: List[str]) -> set:
+    t = re.sub(r"[【\[(（].{0,12}?[】\])）]", " ", title.lower())  # 【獨家】(影) [快訊] 這類標籤
+    for k in drop:  # 這檔股票自己的名字 / 代號每則都有, 不能拿來判斷是不是同一事件
+        t = t.replace(k, " ")
+    if market == "US":
+        return {w for w in re.findall(r"[a-z0-9$']+", t) if len(w) > 2 and w not in _EN_STOP}
+    s = _PUNCT.sub("", t)
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def _same_event(a: set, b: set, idf: Dict[str, float]) -> bool:
+    """加權重疊: 共同出現的「少見詞」(只在少數幾則出現, 例如 DSX POD、劉揚偉) 權重高,
+    很多則都有的詞 (台股、輝達) 權重低。"""
+    if not a or not b:
+        return False
+    w = lambda s: sum(idf.get(x, 0.0) for x in s)  # noqa: E731
+    shared = w(a & b)
+    # 0.20: 用 2330 / 2317 / NVDA 2026-12-01 實際新聞調出來的門檻 —— ≥0.20 的配對人工檢查都是同一事件,
+    # 0.19 開始出現不同事件 (例: 台積電「尾盤爆賣單」vs 隔天「尾盤爆買單」)。
+    return shared / max(1e-9, min(w(a), w(b))) >= 0.20
+
+
+def dedupe_news(items: List[Dict], market: str, sid: str, name: str = "", max_n: int = 8) -> List[Dict]:
+    """同一事件不同媒體的報導合併成一則 (列出幾家報導), 去掉節目 / 論壇 / 盤勢流水帳,
+    只留標題提到這檔股票的新聞。回最新在前的 max_n 則, 每則帶 sources / n。"""
+    import math
+    keys = [k.lower() for k in (sid, name) if k]
+    relevant, rest = [], []
+    for it in items:
+        title = clean_title(str(it.get("title") or ""))
+        if not title or _NOISE.search(title):
+            continue
+        (relevant if any(k in title.lower() for k in keys) else rest).append(dict(it, title=title))
+    pool = relevant if len(relevant) >= 3 else relevant + rest  # 幾乎都沒提到 → 不硬篩, 避免空白
+    pool.sort(key=lambda x: x.get("ts") or 0, reverse=True)
+    toks = [_tokens(it["title"], market, keys) for it in pool]
+    df: Dict[str, int] = {}
+    for ts_ in toks:
+        for x in ts_:
+            df[x] = df.get(x, 0) + 1
+    n = max(1, len(pool))
+    idf = {x: math.log((n + 1) / c) for x, c in df.items()}  # 只出現一次的詞 ≈ log(N), 很常見的詞 → 0
+    clusters: List[Dict] = []
+    for it, tk in zip(pool, toks):
+        for c in clusters:
+            if any(_same_event(tk, other, idf) for other in c["_toks"]):
+                src = it.get("source") or ""
+                if src and src not in c["sources"]:
+                    c["sources"].append(src)
+                c["n"] += 1
+                c["_toks"].append(tk)
+                break
+        else:
+            clusters.append(dict(it, sources=[it.get("source")] if it.get("source") else [], n=1, _toks=[tk]))
+    for c in clusters:
+        c.pop("_toks", None)
+    return clusters[:max_n]
+
+
+def news_sentiment(title: str, market: str) -> str:
+    try:
+        from radar.analysis import stock_catalyst as sc
+        s = sc._score_news_sentiment(title, lang="zh" if market == "TW" else "en").get("score", 0)
+        return "🟢" if s > 0 else ("🔴" if s < 0 else "⚪")
+    except Exception as e:
+        print(f"[tg_bot] sentiment fail: {e}", flush=True)
+        return "⚪"
+
+
+def fetch_news(market: str, sid: str, name: str = "", max_n: int = 8) -> List[Dict]:
+    return dedupe_news(_fetch_raw_news(market, sid, name), market, sid, name, max_n)
 
 
 def fmt_news(market: str, sid: str, name: str = "") -> str:
+    if market == "US" and not name:
+        name = us_short_name(get_fundamentals(market, sid).get("long_name"))
     items = fetch_news(market, sid, name)
-    head = f"📰 {title_line(market, sid, name)} 近期新聞"
+    head = f"📰 {title_line(market, sid, name)} 近 2 週新聞"
     if not items:
-        return head + "\n\n目前沒有抓到新聞。"
-    lines = [head, ""]
-    for i, it in enumerate(items, 1):
-        t = esc(it["title"][:120])
+        return head + "\n\n目前沒有抓到相關新聞。"
+    lines = [head, "<i>同一事件多家報導已合併 · 🟢 偏多 🔴 偏空 ⚪ 中性 (標題關鍵字判斷)</i>", ""]
+    for it in items:
+        t = esc(it["title"][:110])
         link = it.get("link") or ""
         t = f'<a href="{html.escape(link, quote=True)}">{t}</a>' if link.startswith("http") else t
-        meta = " · ".join(x for x in (it.get("date"), esc(it.get("source", ""))) if x)
-        lines.append(f"{i}. {t}" + (f"\n    <i>{meta}</i>" if meta else ""))
+        srcs = [re.split(r"\s+[-|–]\s+", s_)[0][:18] for s_ in (it.get("sources") or [])]
+        src = esc("、".join(srcs[:3]) + (f" 等 {len(srcs)} 家" if len(srcs) > 3 else ""))
+        meta = " · ".join(x for x in (it.get("date"), src) if x)
+        if it.get("n", 1) > 1:
+            meta += f" · 🔁 {it['n']} 篇報導"
+        lines.append(f"{news_sentiment(it['title'], market)} {t}" + (f"\n    <i>{meta}</i>" if meta else ""))
     return "\n".join(lines)
+
+
+def display_name(market: str, sid: str) -> str:
+    """不打網路的名稱查詢 (台股對照表 / 美股已快取的基本面)。"""
+    if market == "TW":
+        return tw_name(sid)
+    hit = _FUND_CACHE.get((market, sid))
+    return us_short_name((hit[1] if hit else {}).get("long_name"))
 
 
 def fmt_deep(market: str, sid: str, name: str = "") -> str:

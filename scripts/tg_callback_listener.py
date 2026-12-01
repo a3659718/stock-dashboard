@@ -241,7 +241,7 @@ def _handle_sl(market: str, sid: str):
 # 指令與按鈕
 # ---------------------------------------------------------------------------
 def _name(market: str, sid: str) -> str:
-    return tg_bot.tw_name(sid) if market == "TW" else ""
+    return tg_bot.display_name(market, sid)
 
 
 def do_quote(chat_id, market: str, sid: str, name: str = "", message_id=None, force: bool = False) -> None:
@@ -449,6 +449,7 @@ def main_loop(run_minutes: int = 0, chain: bool = False) -> None:
     if chain:
         _chain_next(run_minutes)
     set_commands()
+    tg_bot.prewarm()
     deadline = time.time() + run_minutes * 60 if run_minutes else None
     print(f"[tg_listener] 啟動 long-poll" + (f", 本輪 {run_minutes} 分鐘" if run_minutes else " (Ctrl-C 結束)"),
           flush=True)

@@ -67,6 +67,56 @@ class FormatTests(unittest.TestCase):
         self.assertIn("抓不到", t)
 
 
+def _n(title, src, ts):
+    return {"title": title, "source": src, "ts": ts, "date": "12/01", "link": ""}
+
+
+class NewsDedupeTests(unittest.TestCase):
+    """2026-12-01 實際新聞標題: 同一事件不同媒體要合併, 雜訊要去掉, 不同事件不能被併在一起。"""
+
+    def test_same_event_different_wording_merged(self):
+        items = [
+            _n("鴻海率先於美國量產輝達DSX POD，明年初問世", "MoneyDJ", 10),
+            _n("Nvidia AI 工廠邁入模組化時代，鴻海將率先於美國投產 DSX POD", "TechNews", 9),
+            _n("鴻海成輝達DSX POD首家製造商 劉揚偉：已做好規模化量產準備", "鉅亨網", 8),
+            _n("鴻海搶攻輝達模組化AI工廠 劉揚偉：已做好量產準備", "自由財經", 7),
+            _n("鴻海EV事業面臨考驗 關潤表態不放棄進軍日本乘用車", "Yahoo股市", 6),
+            _n("「00919妹妹」00946換股！「12進12出」砍鴻海、廣達 增群聯、元太", "Yahoo股市", 5),
+            _n("鴻海11月營收創同期新高 雲端網路產品強勁", "經濟日報", 4),
+            _n("鴻海(2317) 個股概覽", "CMoney", 3),
+            _n("2317 鴻海 - 投信+87 緯創+3,246 - 股市爆料同學會", "CMoney", 2),
+        ]
+        out = tg_bot.dedupe_news(items, "TW", "2317", "鴻海", max_n=20)
+        titles = [c["title"] for c in out]
+        self.assertEqual(out[0]["n"], 4)                                 # DSX POD 四家合成一則
+        self.assertEqual(out[0]["sources"], ["MoneyDJ", "TechNews", "鉅亨網", "自由財經"])
+        self.assertEqual(len(out), 4)                                    # + EV、換股、營收 三個不同事件
+        self.assertFalse(any("個股概覽" in t or "爆料同學會" in t for t in titles))
+
+    def test_different_events_not_merged(self):
+        items = [_n("傳選前新加坡主權基金大賣台積電…國科會說話了", "A", 3),
+                 _n("台積電A14 AI設計套件首度公開！ADK、傳統PDK五大差異比一比", "B", 2),
+                 _n("誰在狂殺台積電？外資今年賣超134萬張 謝金河揭絕佳好買點", "C", 1)]
+        self.assertEqual(len(tg_bot.dedupe_news(items, "TW", "2330", "台積電")), 3)
+
+    def test_us_noise_filtered(self):
+        items = [_n("Apple Inc. $AAPL Shares Sold by Providence First Trust Co", "MarketBeat", 5),
+                 _n("Apple Inc. $AAPL Stock: Alta Advisers Ltd Boosts Stake", "MarketBeat", 4),
+                 _n("International Assets Investment Management LLC Sells 16,573 Shares of Apple", "MarketBeat", 3),
+                 _n("Apple (AAPL) Sees $439.3 Million in Net ETF Buying on Nov. 27", "GuruFocus", 2),
+                 _n("Apple Stock Faces Fresh Scrutiny After Major Insider Sale", "TradingView", 1)]
+        out = tg_bot.dedupe_news(items, "US", "AAPL", "Apple")
+        self.assertEqual([c["source"] for c in out], ["TradingView"])
+
+    def test_title_cleanup_and_names(self):
+        self.assertEqual(tg_bot.clean_title("輝達擴大美國製造鴻海：模組化AI工廠明年初交付| 全球財經| 全球"),
+                         "輝達擴大美國製造鴻海：模組化AI工廠明年初交付")
+        self.assertEqual(tg_bot.clean_title("鴻海率先於美國量產輝達DSX POD，明年初問世- 新聞"),
+                         "鴻海率先於美國量產輝達DSX POD，明年初問世")
+        self.assertEqual(tg_bot.us_short_name("NVIDIA Corporation"), "NVIDIA")
+        self.assertEqual(tg_bot.us_short_name("Apple Inc."), "Apple")
+
+
 class FlowTests(unittest.TestCase):
     """模擬 Telegram API: 指令 → 先送「查詢中」→ 原地更新成結果卡片。"""
 
