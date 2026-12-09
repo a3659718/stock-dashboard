@@ -279,7 +279,7 @@ def _summarize_tw_for_ai(data: dict) -> str:
             lines.append(f"美股強勢板塊: {top_sec}")
         fg_d = us_ov.get("fg") or {}
         if fg_d.get("score") is not None:
-            lines.append(f"CNN F&G: {fg_d['score']:.0f} ({fg_d.get('rating')})")
+            lines.append(f"CNN F&amp;G: {fg_d['score']:.0f} ({fg_d.get('rating')})")
         lines.append("")
 
     # 日韓 leading indicator (比台股早 1 小時開盤)

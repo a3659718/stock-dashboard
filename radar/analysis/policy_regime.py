@@ -245,7 +245,8 @@ def fmt_policy_regime_tg(rows: List[Dict]) -> str:
             parts.append(f"美 {_pct(us['rel20'])}")
         if tw:
             parts.append(f"台 {_pct(tw['rel20'])}")
-        lines.append(f"{DIRECTION_LABEL[r['direction']]} <b>{html.escape(r['name'])}</b> "
-                     f"{' / '.join(parts) or '無資料'}｜{r['verdict']}")
+        # 手機排版 (2026-12-10): 名稱一行、數字一行 (原本擠一行 ~74 寬, 手機折成 3 行)
+        lines.append(f"{DIRECTION_LABEL[r['direction']]} <b>{html.escape(r['name'])}</b>")
+        lines.append(f"    {' / '.join(parts) or '無資料'} · {r['verdict']}")
     lines += ["", "⚠️ 情境假設，非投資建議；價格只說明市場是否已反映。"]
     return "\n".join(lines)

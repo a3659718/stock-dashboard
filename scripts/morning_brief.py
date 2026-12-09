@@ -104,13 +104,15 @@ def _section_pick_review() -> str:
 def _section_us_overnight() -> str:
     """美股隔夜 + SOX + NDX 表現."""
     lines = ["🌎 <b>美股隔夜</b>"]
+    # Bug fix (2026-12-10): 原本抓 SPY / QQQ / DIA (ETF) 卻標成 S&P500 / Nasdaq100 / Dow →
+    # 顯示「S&P500: 722.95」, 跟看盤軟體的指數點位 (~7,200) 對不上。改抓真正的指數。
     symbols = [
-        ("SPY", "S&P500"),
-        ("QQQ", "Nasdaq100"),
-        ("DIA", "Dow"),
+        ("^GSPC", "S&amp;P 500"),  # HTML 模式下 & 要跳脫, 否則整封退回純文字
+        ("^NDX", "Nasdaq 100"),
+        ("^DJI", "道瓊"),
         ("^SOX", "費半"),
         ("^IXIC", "Nasdaq"),
-        ("^RUT", "Russell2k"),
+        ("^RUT", "羅素 2000"),
     ]
     for sym, name in symbols:
         try:
@@ -129,7 +131,7 @@ def _section_us_overnight() -> str:
     try:
         fg = ds.fetch_fear_greed()
         if fg and fg.get("score") is not None:
-            lines.append(f"  😱 Fear&Greed: {float(fg['score']):.0f} ({fg.get('rating', '?')})")
+            lines.append(f"  😱 Fear&amp;Greed: {float(fg['score']):.0f} ({fg.get('rating', '?')})")
     except Exception:
         pass
     return "\n".join(lines) if len(lines) > 1 else ""

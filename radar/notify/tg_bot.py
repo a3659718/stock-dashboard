@@ -379,7 +379,7 @@ def fmt_quote(market: str, sid: str, d: Dict) -> str:
         lines.append(f"同族群: {top}")
     elif not d.get("peers_done"):
         lines.append("<i>⏳ 族群比較計算中 (台股約 1~2 分鐘), 完成後這張卡會自動更新評分</i>")
-    lines.append(f"5 日相對{'加權' if market == 'TW' else 'S&P 500'}: {_f(rs, suffix=' pp')}")
+    lines.append(f"5 日相對{'加權' if market == 'TW' else 'S&amp;P 500'}: {_f(rs, suffix=' pp')}")
     fparts = []
     if fund.get("pe"):
         fparts.append(f"PE {esc(fund.get('pe_label') or _f(fund['pe'], '{:.1f}'))}")

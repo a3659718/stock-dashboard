@@ -215,6 +215,9 @@ def send_message(text: str, disable_preview: bool = True,
     text = str(text)
 
     if text and not _stamped:
+        # 手機排版 (2026-12-10): 長行在分隔符處重新斷行、縮排上限、去掉對齊用空白 (radar/notify/mobile_layout.py)
+        from radar.notify import mobile_layout
+        text = mobile_layout.tidy(text)
         try:
             text = text.rstrip() + f"\n\n🕐 <i>{_tpe_now_str()} 送出</i>"
         except Exception:
@@ -1612,8 +1615,8 @@ def fmt_tw_close_analysis(data: dict) -> str:
             theme = r["題材"]
             avg = _to_f(r.get("平均%", 0))
             asia_secs = theme_map.get(theme, [])
-            tw_arrow = "+" if avg >= 0 else ""
-            line = f"\n<b>{_esc(theme)}</b>: 台股 {tw_arrow}{avg}%"
+            # Bug fix (2026-12-10): 原本 {avg}% 沒四捨五入 → 「台股 +1.2345678%」
+            line = f"\n<b>{_esc(theme)}</b>: 台股 {avg:+.2f}%"
             if asia_secs:
                 asia_parts = []
                 for sec in asia_secs:
@@ -1621,8 +1624,7 @@ def fmt_tw_close_analysis(data: dict) -> str:
                     if p is not None:
                         try:
                             pf = float(p)
-                            sign = "+" if pf >= 0 else ""
-                            asia_parts.append(f"{_esc(sec)} {sign}{pf}%")
+                            asia_parts.append(f"{_esc(sec)} {pf:+.2f}%")  # 原本 {pf}% 沒四捨五入
                         except (TypeError, ValueError):
                             pass
                 if asia_parts:
@@ -1868,7 +1870,11 @@ def fmt_combined_intraday_alerts(
             pct_pc = (current / prior_close - 1) * 100
             sign_d = "+" if pct_pc > 0 else ""
             day_extra = f"  · 當日 {sign_d}{pct_pc:.2f}% (vs 昨收)"
-        lines.append(f"{country_tag}<b>{name_esc}</b> <code>{sym_esc}</code> {cur_str}{header_extra}{day_extra}")
+        # 手機排版 (2026-12-10): 原本名稱 / 現價 / vs 開 / vs 昨收 全擠一行 (~75 寬, 手機折成 3 行) → 拆兩行
+        lines.append(f"{country_tag}<b>{name_esc}</b> <code>{sym_esc}</code> <b>{cur_str}</b>")
+        _chg = " · ".join(x.strip(" ·") for x in (day_extra, header_extra) if x)
+        if _chg:
+            lines.append(f"  {_chg}")
 
         # === 今日 K 線走勢 line (4 個 key 價位, 視覺一目了然) ===
         if today_open is not None and current is not None:
@@ -3100,7 +3106,7 @@ def fmt_holdings_daily(holdings: list) -> str:
         prob = adv.get("next_day_up_prob", 50)
         sign = "+" if today > 0 else ""
         summary_lines.append(
-            f"  <code>{_esc(sid)}</code> {_esc(name)} {_esc(cur)} ({sign}{today:.2f}%) → "
+            f"  <code>{_esc(sid)}</code> {_esc(name)} {_fmt_num(cur) if cur else '—'} ({sign}{today:.2f}%) → "
             f"<b>{_esc(action)}</b> 隔日{_esc(prob)}%"
         )
     if summary_lines:
@@ -3123,13 +3129,14 @@ def fmt_holdings_daily(holdings: list) -> str:
         sign = "+" if today > 0 else ""
 
         # 標題行
-        head = f"<b>{_esc(sid)} {_esc(name)}</b> {cur} ({sign}{today:.2f}%)"
+        # Bug fix (2026-12-10): 現價 / 進場價原本直接印 float (可能出現 226.49999999)
+        head = f"<b>{_esc(sid)} {_esc(name)}</b> {_fmt_num(cur)} ({sign}{today:.2f}%)"
         if ep:
             try:
                 ep_f = float(ep)
                 roi = (cur / ep_f - 1) * 100 if ep_f > 0 else 0
                 roi_sign = "+" if roi > 0 else ""
-                head += f" · 進場{ep_f} ROI {roi_sign}{roi:.2f}%"
+                head += f" · 進場 {_fmt_num(ep_f)} · 報酬 {roi_sign}{roi:.2f}%"
             except (TypeError, ValueError, ZeroDivisionError):
                 pass
         lines.append(head)
@@ -3199,6 +3206,33 @@ def fmt_holdings_daily(holdings: list) -> str:
 
 
 
+US_EARNINGS_SOON_DAYS = 14     # 財報在這麼多天內才顯示
+US_EARNINGS_RECENT_DAYS = 3    # 剛公布財報 (這麼多天內) 也顯示, 附驚喜 %
+
+
+def _us_earnings_line(ev) -> str:
+    """美股財報提示 (手機排版, 2026-12-10): 原本每檔都印「財報: Next earnings 2027-01-21 【43 天後】」,
+    開盤推播 14 檔就多 14 行, 一兩個月後的財報對當天交易沒有意義。只在快公布 / 剛公布時顯示, 回 "" = 不顯示。"""
+    if not ev:
+        return ""
+    try:
+        from radar.core import clock as _clock
+        today = _clock.market_today("US")
+        d = ev.get("days_until_next")
+        nxt = ev.get("next_earnings")
+        if d is not None and nxt is not None and 0 <= int(d) <= US_EARNINGS_SOON_DAYS:
+            when = "今天" if int(d) == 0 else f"{int(d)} 天後"
+            return f"📅 財報 {nxt:%m/%d}（{when}）"
+        last = ev.get("last_earnings")
+        if last is not None and 0 <= (today - last).days <= US_EARNINGS_RECENT_DAYS:
+            s = ev.get("last_surprise_pct")
+            tail = f" · 驚喜 {float(s):+.1f}%" if s is not None else ""
+            return f"📅 剛公布財報 {last:%m/%d}{tail}"
+    except Exception as e:
+        print(f"[notifier] earnings line fail: {e}", flush=True)
+    return ""
+
+
 def fmt_us_open_picks(data: dict, ai_text: str = "") -> str:
     """美股開盤後 30 分推播."""
     if data.get("error"):
@@ -3257,9 +3291,9 @@ def fmt_us_open_picks(data: dict, ai_text: str = "") -> str:
                     f"  • <b><code>{_esc(sym)}</code></b>  "
                     f"今日 {_safe_pct(today)} · 20d {_safe_pct(twenty)}"
                 )
-                ev = events.get(str(sym))
-                if ev and ev.get("summary") and ev["summary"] != "—":
-                    lines.append(f"    財報: {_esc(ev['summary'])}")
+                _el = _us_earnings_line(events.get(str(sym)))
+                if _el:
+                    lines.append(f"    {_el}")
 
     growth = data.get("growth")
     if growth is not None and not growth.empty:
@@ -3275,9 +3309,9 @@ def fmt_us_open_picks(data: dict, ai_text: str = "") -> str:
                 f"  • <b><code>{_esc(sym)}</code></b>  "
                 f"今日 {_safe_pct(today)} · 20d {_safe_pct(twenty)} · {_esc(score)}/10"
             )
-            ev = events.get(str(sym))
-            if ev and ev.get("summary") and ev["summary"] != "—":
-                lines.append(f"    財報: {_esc(ev['summary'])}")
+            _el = _us_earnings_line(events.get(str(sym)))
+            if _el:
+                lines.append(f"    {_el}")
 
     # 落後股 / 跟漲機會
     lines.extend(_fmt_laggards_block(

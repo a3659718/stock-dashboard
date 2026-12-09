@@ -39,6 +39,8 @@ _MARKET_PROXY = {"TW": "^TWII", "US": "SPY"}
 
 # 每個市場在驗收段落最多列幾檔 (TG 訊息長度控制)
 _MAX_LIST_PER_MARKET = 6
+# 結算日超過這麼多天就不再當成「昨日推薦驗收」顯示 (含週末 / 連假的空檔)
+MAX_REVIEW_AGE_DAYS = 7
 
 
 def _today_tpe_str() -> str:
@@ -141,6 +143,16 @@ def review_data(refresh: bool = True) -> Dict:
         if not rows:
             continue
         latest = max(r["actual_date"] for r in rows)
+        # Bug fix (2026-12-10): 沒有檢查結算日多舊 → 推薦紀錄一斷 (例: 推播停了幾天),
+        # 晨報會一直把幾週甚至幾個月前的結果當成「昨日推薦驗收」再推一次。超過 7 天就不顯示。
+        try:
+            _age = (dt.date.fromisoformat(signal_tracker._today_str()[:10])
+                    - dt.date.fromisoformat(str(latest)[:10])).days
+            if _age > MAX_REVIEW_AGE_DAYS:
+                print(f"[pick_review] {mkt} 最近結算日 {latest} 已是 {_age} 天前, 不列入驗收", flush=True)
+                continue
+        except ValueError as e:
+            print(f"[pick_review] {mkt} 結算日格式異常 ({latest}): {e}", flush=True)
         batch = [r for r in rows if r.get("actual_date") == latest]
         # 同一檔可能同時被多個訊號推 (例如晨報 + 盤前) — 以 stock_id 去重, 只留一筆
         seen = set()

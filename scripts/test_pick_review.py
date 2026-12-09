@@ -143,6 +143,9 @@ set_clock("2026-09-20", "2026-09-20", None)
 st.evaluate_pending()
 r = {(x["stock_id"], x["signal_type"]): x for x in st.load_records()}[("DEAD", "us_buy_picks")]
 chk(bool(r["extras"].get("_no_data")), "20 天後標記 _no_data, 之後不再重複抓行情")
+d = pr.review_data(refresh=False)
+chk(d["TW"] is None and d["US"] is None,
+    "最近結算日 (8/24) 已是 27 天前 → 不再當成「昨日推薦驗收」顯示 (2026-12-10 修)")
 
 print("\n" + ("=" * 72))
 print("結果: %d 失敗" % len(FAILS))
