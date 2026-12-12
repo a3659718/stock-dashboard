@@ -206,6 +206,18 @@ def build_heartbeat_message() -> Tuple[str, bool]:
     st_ok,  st_info  = _check_state_persistence()
     etf_status       = _check_etf_freshness()
 
+    # 昨日 Gemini 用量 (2026-12-12): 有失敗 = 撞到額度上限或服務異常 → 視為不健康, 這封日報才會推出去
+    try:
+        from radar.core import system_health as _sh
+        _gm_usage = _sh.fmt_gemini_usage_line()
+        _y = (dt.datetime.utcnow() + dt.timedelta(hours=8)).date() - dt.timedelta(days=1)
+        _gm_fail = int((_sh.gemini_usage(_y.strftime("%Y-%m-%d")) or {}).get("fail", 0) or 0)
+    except Exception as _ue:
+        print(f"[heartbeat] gemini usage read fail: {_ue}", flush=True)
+        _gm_usage, _gm_fail = "", 0
+    if _gm_fail:
+        gm_ok = False
+        gm_info = f"{gm_info} · 昨日有 {_gm_fail} 次呼叫失敗 (可能撞到免費額度上限)"
     all_critical_ok = yf_ok and fm_ok and tg_ok  # Gemini / state 是 nice-to-have
     overall_icon = "🟢" if all_critical_ok and st_ok else ("🟡" if all_critical_ok else "🔴")
 
@@ -220,6 +232,7 @@ def build_heartbeat_message() -> Tuple[str, bool]:
         f"  {('✅' if yf_ok else '❌')} yfinance — {_esc_hb(yf_info)}",
         f"  {('✅' if fm_ok else '❌')} FinMind — {_esc_hb(fm_info)}",
         f"  {('✅' if gm_ok else '❌')} Gemini — {_esc_hb(gm_info)}",
+        *([f"     {_esc_hb(_gm_usage)}"] if _gm_usage else []),
         f"  {('✅' if tg_ok else '❌')} Telegram — {_esc_hb(tg_info)}",
         "",
         "<b>State 持久化</b>",
@@ -257,7 +270,7 @@ def build_heartbeat_message() -> Tuple[str, bool]:
             "你會收到大量重複警報. 請設定 Google Sheets credentials.</i>"
         )
 
-    all_healthy = all_critical_ok and st_ok  # 對應 overall_icon 是不是 🟢
+    all_healthy = all_critical_ok and st_ok and not _gm_fail  # 昨日 Gemini 有失敗也要推出來讓使用者知道
 
     # M3 fix: 走 byte-length truncate, 避免 ETF 監控擴張後超過 TG 4096 byte 上限
     try:

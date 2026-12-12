@@ -199,17 +199,17 @@ def build_us_ipo_preview_msg() -> str:
     if not listings:
         return ""
 
-    # Gemini 評估 + 過濾
+    # Gemini 評估 + 過濾 (先一次批次評估全部, 2026-12-12)
     candidates = []
-    for s in listings[:8]:
-        # 給 Gemini 用的 dict (補預設 industry/desc)
-        eval_input = {
-            "stock_id": s.get("stock_id", ""),
-            "stock_name": s.get("stock_name", ""),
-            "industry": s.get("industry", "") or "US Stock",
-            "offer_price": s.get("offer_price", 0),
-            "business_description": s.get("business_description", "") or s.get("stock_name", ""),
-        }
+    _inputs = [{
+        "stock_id": s.get("stock_id", ""),
+        "stock_name": s.get("stock_name", ""),
+        "industry": s.get("industry", "") or "US Stock",
+        "offer_price": s.get("offer_price", 0),
+        "business_description": s.get("business_description", "") or s.get("stock_name", ""),
+    } for s in listings[:8]]
+    _prefetch_ipo_analysis(_inputs)
+    for s, eval_input in zip(listings[:8], _inputs):
         analysis = _gemini_analyze_ipo(eval_input)
         if analysis.get("worth_buying") == "no":
             print(f"[ipo_us_preview] skip {s.get('stock_id','')} {s.get('stock_name','')[:30]} "
@@ -345,6 +345,84 @@ def _estimate_industry_pe(industry: str) -> Optional[float]:
     return 18
 
 
+# 同一次執行內的 IPO AI 評估快取 (2026-12-12): 原本每檔 IPO 各問一次 Gemini (最多 8 次),
+# 改成 _prefetch_ipo_analysis() 一次問完全部, _gemini_analyze_ipo() 先查這裡。
+_IPO_AI_CACHE: Dict[str, Dict] = {}
+
+_IPO_RULES = (
+    "判斷準則:\n"
+    "- 合理價: 承銷價 ± 30% 區間\n"
+    "- 競爭力: 看公司是否有獨家技術 / 大客戶 / 進入門檻\n"
+    "- worth_buying:\n"
+    "  · yes = 熱門題材 + 估值便宜 (合理價 > 承銷價 +20%) + 競爭力強\n"
+    "  · maybe = 普通題材 / 估值合理\n"
+    "  · no = 估值嚴重高估 (合理價 < 承銷價 -10%) / 弱題材 / 競爭力差\n"
+    "- 嚴格: 寧錯殺勿縱放. 無明顯題材或估值貴就標 no\n"
+    "- entry_action 要具體, 給數字"
+)
+
+
+def _ipo_brief(ipo: Dict) -> str:
+    sid = ipo.get("stock_id", "")
+    name = ipo.get("stock_name", "")
+    industry = ipo.get("industry", "")
+    offer = float(ipo.get("offer_price", 0) or 0)
+    desc = ipo.get("business_description", "") or "(未提供)"
+    industry_pe = _estimate_industry_pe(industry) or 18
+    themes = _classify_theme(desc, name, industry)
+    return (f"代號: {sid}\n股名: {name}\n產業: {industry}\n承銷價: {offer:.2f}\n業務: {desc[:300]}\n"
+            f"同業平均 PE: {industry_pe}\n題材: {' / '.join(themes) if themes else '無明顯'}")
+
+
+def _parse_ipo_ai(parsed: Dict) -> Dict:
+    wb = (parsed.get("worth_buying", "maybe") or "maybe").lower()
+    if wb not in ("yes", "maybe", "no"):
+        wb = "maybe"
+    return {
+        "reasonable_price_low": parsed.get("reasonable_price_low"),
+        "reasonable_price_high": parsed.get("reasonable_price_high"),
+        "competitive": parsed.get("competitive", ""),
+        "entry_action": parsed.get("entry_action", ""),
+        "worth_buying": wb,
+        "worth_reason": parsed.get("worth_reason", ""),
+        "raw": "gemini",
+    }
+
+
+def _prefetch_ipo_analysis(ipos: List[Dict]) -> None:
+    """一次 Gemini 呼叫評估多檔 IPO, 結果放進 _IPO_AI_CACHE; 失敗就什麼都不放 (逐檔流程照舊)。"""
+    todo = [i for i in ipos if i.get("stock_id") and str(i.get("stock_id")) not in _IPO_AI_CACHE]
+    if len(todo) < 2:
+        return  # 0~1 檔直接走單檔流程即可
+    try:
+        from radar.analysis import ai_analyzer
+        if not ai_analyzer.gemini_available():
+            return
+        model = ai_analyzer._get_model()
+        if not model:
+            return
+        blocks = "\n\n".join(f"### IPO {n + 1}\n{_ipo_brief(i)}" for n, i in enumerate(todo))
+        prompt = (
+            f"你是新股分析師. 逐檔評估下面 {len(todo)} 檔 IPO 值不值得買, 回 JSON 陣列 (繁中, 不要其他字), "
+            "每檔一個物件, 欄位: stock_id, reasonable_price_low (number), reasonable_price_high (number), "
+            "competitive (1 句), entry_action (具體進場建議, 給數字), worth_buying (yes / maybe / no), "
+            "worth_reason (1 句).\n\n" + _IPO_RULES + "\n\n" + blocks
+        )
+        resp = model.generate_content(prompt)
+        import re as _re, json as _json
+        text = (resp.text or "").strip() if resp else ""
+        m = _re.search(r"\[[\s\S]*\]", text)
+        if not m:
+            print(f"[ipo] batch 回應不是 JSON 陣列, 改逐檔: {text[:120]}", flush=True)
+            return
+        for d in _json.loads(m.group(0)):
+            if isinstance(d, dict) and d.get("stock_id"):
+                _IPO_AI_CACHE[str(d["stock_id"]).strip()] = _parse_ipo_ai(d)
+        print(f"[ipo] 一次評估 {len(todo)} 檔 IPO (原本要 {len(todo)} 次 Gemini)", flush=True)
+    except Exception as e:
+        print(f"[ipo] batch gemini fail (改逐檔): {e}", flush=True)
+
+
 def _gemini_analyze_ipo(ipo: Dict) -> Dict:
     """Gemini 分析 — 合理價 / 競爭力 / 進場建議 / 值不值得買.
 
@@ -368,6 +446,12 @@ def _gemini_analyze_ipo(ipo: Dict) -> Dict:
     desc = ipo.get("business_description", "") or "(未提供)"
     industry_pe = _estimate_industry_pe(industry) or 18
     themes = _classify_theme(desc, name, industry)
+
+    # 已在 _prefetch_ipo_analysis 批次評估過 → 直接用
+    _hit = _IPO_AI_CACHE.get(str(sid))
+    if _hit:
+        out.update(_hit)
+        return out
 
     # Try Gemini
     try:
@@ -469,6 +553,7 @@ def build_today_listing_msg() -> str:
 
     # 先 evaluate 所有 IPO, 過濾掉 worth_buying='no'
     candidates = []
+    _prefetch_ipo_analysis(listings[:8])  # 一次批次評估全部 (2026-12-12)
     for ipo_data in listings[:8]:
         analysis = _gemini_analyze_ipo(ipo_data)
         if analysis.get("worth_buying") == "no":
@@ -568,6 +653,7 @@ def build_next_week_preview_msg() -> str:
 
     # 過濾 worth_buying='no'
     candidates = []
+    _prefetch_ipo_analysis(listings[:8])  # 一次批次評估全部 (2026-12-12)
     for ipo_data in listings[:8]:
         analysis = _gemini_analyze_ipo(ipo_data)
         if analysis.get("worth_buying") == "no":

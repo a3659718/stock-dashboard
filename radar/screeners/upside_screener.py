@@ -93,6 +93,9 @@ except Exception:
 # 設定 (可以後續抽到 config.py)
 # ---------------------------------------------------------------------------
 DEFAULT_MAX_STOCKS = 200
+# 台股長線 Gemini 目標價 (target_fundamental_*): 沒有任何地方顯示 → 2026-12-12 停用省 Gemini 額度。
+# 之後要在推播 / 網頁顯示時再改成 True (並換成台股版 prompt)。
+TW_GEMINI_TARGETS = False
 
 # 起漲初期參數
 EARLY_PARAMS = {
@@ -737,7 +740,11 @@ def _run_upside_screen_impl(market: str = "all", max_stocks: int = DEFAULT_MAX_S
     gemini_targets_loaded = 0
     try:
         from radar.analysis import gemini_target_estimator as _gte
-        top_for_gemini = [p for p in all_picks[:5] if p.get("score", 0) >= 70]
+        # 2026-12-12 停用 (TW_GEMINI_TARGETS=False): 算出來的 target_fundamental_* 沒有任何推播 / 網頁顯示
+        # (唯一會印的 fmt_pick_md 沒人呼叫), 晨報 / 盤前 / 盤後每次跑最多 5 次 Gemini 全部白花。
+        # 而且 prompt 是美股版 (「this US stock」、$ 價格、要 P/S 卻沒給估值資料), 對台股估出來的數字本來就不可靠。
+        top_for_gemini = ([p for p in all_picks[:5] if p.get("score", 0) >= 70]
+                          if TW_GEMINI_TARGETS else [])
         if top_for_gemini:
             feat_map = {}
             theme_map = {}

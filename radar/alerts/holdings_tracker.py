@@ -59,6 +59,8 @@ def save_predictions(holdings_results: List[Dict]) -> int:
             "target_mid": adv.get("target_mid"),
             "stop_loss": adv.get("stop_loss"),
             "confidence": adv.get("confidence"),
+            # 2026-12-12: AI 或規則式備案 (備案的機率是 50±分數×5 湊出來的, 不能算進 AI 準確率)
+            "source": adv.get("source", "unknown"),
             "current_when_predicted": tech.get("current"),
             "predicted_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             "validated": False,
@@ -184,6 +186,8 @@ def accuracy_summary(lookback_days: int = 30) -> Dict:
         for sid, p in day_preds.items():
             if not p.get("validated"):
                 continue
+            if p.get("source") == "rule":
+                continue  # 規則式備案的「機率」不是 AI 給的, 不算進 AI 準確率
             total += 1
             ok = bool(p.get("correct_direction"))
             if ok:

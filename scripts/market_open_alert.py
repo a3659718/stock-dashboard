@@ -365,7 +365,21 @@ def _run_us_open_main(market: str) -> bool:
     if data.get("error"):
         print(f"data error: {data['error']}", flush=True)
     ai_text = ""
-    if ai_analyzer.gemini_available():
+    # 美股中盤 (開盤後 1.5 小時) 盤勢沒什麼變化時, 不再重跑一次 AI 觀點 (2026-12-12 省 Gemini):
+    # 跟台股中盤同一條規則 —— S&P 500 相對昨收 |漲跌| < 0.5% 就沿用開盤時的 AI 觀點。
+    _skip_us_mid_ai = False
+    if market == "us_mid":
+        try:
+            from radar.data import data_sources as _ds_spx
+            _spx = _ds_spx.fetch_yf_history("^GSPC", period="5d", interval="1d")
+            _c = _spx["Close"].astype(float)
+            _spx_pct = (float(_c.iloc[-1]) / float(_c.iloc[-2]) - 1) * 100
+            _skip_us_mid_ai = abs(_spx_pct) < 0.5
+            print(f"[us_mid] S&P 500 vs 昨收 {_spx_pct:+.2f}% → "
+                  f"{'盤勢平穩, 不重跑 AI 觀點' if _skip_us_mid_ai else '變化夠大, 重跑 AI 觀點'}", flush=True)
+        except Exception as _se:
+            print(f"[us_mid] S&P 變化判斷失敗, 照常跑 AI: {_se}", flush=True)
+    if ai_analyzer.gemini_available() and not _skip_us_mid_ai:
         try:
             ok, ai_text = ai_analyzer.analyze_open_picks("US", _summarize_us_for_ai(data))
             if not ok:
@@ -383,6 +397,8 @@ def _run_us_open_main(market: str) -> bool:
         msg = notifier.fmt_us_open_picks(data, ai_text=ai_text)
         if market == "us_mid":
             msg = msg.replace("美股開盤 · 資金流向", "美股中盤更新 · 資金流向")
+            if _skip_us_mid_ai and msg:
+                msg = msg.rstrip() + "\n\n<i>盤勢平穩 (S&amp;P 500 與昨收差距 ±0.5% 內), AI 觀點請看開盤推播</i>"
     except Exception as _fe:
         print(f"[{market}] fmt_us_open_picks 失敗 (non-fatal): {_fe}", flush=True)
         msg = ""

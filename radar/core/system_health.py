@@ -283,6 +283,59 @@ def record_push(push_type: str, ok: bool, error_msg: Optional[str] = None) -> No
         print(f"[system_health] record_push failed: {e}", flush=True)
 
 
+GEMINI_USAGE_KEEP_DAYS = 14
+
+
+def record_gemini_usage(stats: Dict) -> None:
+    """每次執行結束時把這次的 Gemini 用量累加到 monitor_state["gemini_usage"][台北日期] (2026-12-12)。
+    健康日報用它顯示「昨日呼叫幾次 / 失敗幾次」, 才知道離免費額度上限多遠。"""
+    try:
+        if not stats or not stats.get("calls"):
+            return
+        day = (_now_utc() + dt.timedelta(hours=8)).strftime("%Y-%m-%d")
+        state = watchlist_store.load_monitor_state()
+        usage = state.get("gemini_usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        cur = usage.get(day) if isinstance(usage.get(day), dict) else {}
+        for k in ("calls", "ok", "fail", "fallback", "retry", "waited_sec"):
+            cur[k] = int(cur.get(k, 0) or 0) + int(stats.get(k, 0) or 0)
+        cur["runs"] = int(cur.get("runs", 0) or 0) + 1
+        usage[day] = cur
+        for old in sorted(usage)[:-GEMINI_USAGE_KEEP_DAYS]:
+            usage.pop(old, None)
+        state["gemini_usage"] = usage
+        watchlist_store.save_monitor_state(state, immediate=True)
+    except Exception as e:
+        print(f"[system_health] record_gemini_usage failed: {e}", flush=True)
+
+
+def gemini_usage(day: str) -> Dict:
+    """某個台北日期 (YYYY-MM-DD) 的 Gemini 用量; 沒有紀錄回 {}。"""
+    try:
+        usage = watchlist_store.load_monitor_state().get("gemini_usage") or {}
+        v = usage.get(day)
+        return v if isinstance(v, dict) else {}
+    except Exception as e:
+        print(f"[system_health] gemini_usage read failed: {e}", flush=True)
+        return {}
+
+
+def fmt_gemini_usage_line(day: Optional[str] = None) -> str:
+    """'🤖 Gemini 昨日 57 次 · 失敗 0 · 備援 2' (晨報頁尾 / 健康日報用); 沒紀錄回 ""。"""
+    if day is None:
+        day = ((_now_utc() + dt.timedelta(hours=8)).date() - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    u = gemini_usage(day)
+    if not u.get("calls"):
+        return ""
+    parts = [f"🤖 Gemini 昨日 {u['calls']} 次", f"失敗 {u.get('fail', 0)}"]
+    if u.get("fallback"):
+        parts.append(f"用備援 {u['fallback']}")
+    if u.get("waited_sec"):
+        parts.append(f"排隊 {u['waited_sec']} 秒")
+    return " · ".join(parts)
+
+
 def record_dashboard_open() -> None:
     """用戶開啟健康度 tab 自動 call. 紀錄一筆 DASHBOARD_PING 到 push_history.
     用途: 提供「絕對時間錨」, 對比 cron 推播時間判斷 cron 是否活著.

@@ -421,6 +421,14 @@ def compose_brief() -> str:
     sections = [s for s in sections if s]
     body = "\n\n".join(sections)
     footer = "\n\n<i>※ 演算法產出, 不構成投資建議</i>"
+    # 昨日 Gemini 用量 (2026-12-12): 每天看得到用了幾次、有沒有撞到額度上限
+    try:
+        from radar.core import system_health as _sh
+        _gu = _sh.fmt_gemini_usage_line()
+        if _gu:
+            footer += f"\n<i>{_E(_gu)}</i>"
+    except Exception as _ge:
+        print(f"[morning_brief] gemini usage line fail: {_ge}", flush=True)
     full = header + "\n\n" + body + footer
     if len(full) > MAX_TG_CHARS:
         body_max = MAX_TG_CHARS - len(header) - len(footer) - 50

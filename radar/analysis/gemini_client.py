@@ -31,9 +31,38 @@ DEFAULT_MODEL = "gemini-3.8-flash"
 FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
 _lock = threading.Lock()
-STATS: Dict[str, int] = {"calls": 0, "ok": 0, "fallback": 0, "retry": 0, "fail": 0}
+STATS: Dict[str, int] = {"calls": 0, "ok": 0, "fallback": 0, "retry": 0, "fail": 0, "waited_sec": 0}
 _client = None
 _api_key: Optional[str] = None
+
+# 每分鐘上限 (2026-12-12): 免費額度通常限制每分鐘 10~15 次, 而 15:00 台股盤後會在 1~2 分鐘內連打
+# 十幾次 (持倉分析還是 5 檔並行)。超過就排隊等, 不要讓 Google 直接拒絕。可用 GEMINI_RPM 調整。
+DEFAULT_RPM = 8
+_sent: List[float] = []       # 最近 60 秒內送出的時間點 (monotonic)
+
+
+def rpm_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("GEMINI_RPM") or DEFAULT_RPM))
+    except ValueError:
+        return DEFAULT_RPM
+
+
+def _throttle() -> None:
+    """滑動 60 秒視窗: 已達上限就睡到最早那一筆滿 60 秒 (多執行緒安全)。"""
+    limit = rpm_limit()
+    while True:
+        with _lock:
+            now = time.monotonic()
+            while _sent and now - _sent[0] >= 60:
+                _sent.pop(0)
+            if len(_sent) < limit:
+                _sent.append(now)
+                return
+            wait = 60 - (now - _sent[0]) + 0.05
+        STATS["waited_sec"] += int(round(wait))
+        print(f"[gemini] 已達每分鐘 {limit} 次上限, 等 {wait:.0f} 秒", flush=True)
+        time.sleep(wait)
 
 
 def model_name() -> str:
@@ -124,6 +153,7 @@ def generate(contents: Any, generation_config: Optional[Dict] = None,
     for i, m in enumerate(models):
         for attempt in range(2):
             try:
+                _throttle()
                 raw = _get_client().models.generate_content(model=m, contents=payload, config=cfg)
                 try:
                     text = raw.text or ""
@@ -179,4 +209,12 @@ def available() -> bool:
 def _report() -> None:
     if STATS["calls"]:
         print(f"[gemini] 本次執行呼叫 {STATS['calls']} 次 (成功 {STATS['ok']}, 改用備援模型 {STATS['fallback']}, "
-              f"重試 {STATS['retry']}, 失敗 {STATS['fail']}) · 模型 {model_name()}", flush=True)
+              f"重試 {STATS['retry']}, 失敗 {STATS['fail']}, 排隊 {STATS['waited_sec']} 秒) · 模型 {model_name()}",
+              flush=True)
+        # 累計到每日用量 (晨報頁尾 / 健康日報顯示)。只在 GitHub Actions 記, 本機測試不寫共用狀態。
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            try:
+                from radar.core import system_health
+                system_health.record_gemini_usage(dict(STATS))
+            except Exception as e:
+                print(f"[gemini] 用量紀錄失敗 (non-fatal): {e}", flush=True)

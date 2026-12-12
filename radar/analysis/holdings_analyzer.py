@@ -177,57 +177,49 @@ def _fetch_news(stock_id: str, name: str) -> List[Dict]:
 # ---------------------------------------------------------------------------
 # Gemini 判斷
 # ---------------------------------------------------------------------------
-def _gemini_holding_advice(item: Dict, tech: Dict, chip: Dict, news: List[Dict]) -> Dict:
-    """Gemini 給單檔持倉的綜合建議."""
-    try:
-        from radar.analysis import ai_analyzer as _ai
-    except ImportError:
-        return _fallback_advice(item, tech, chip)
-    if not _ai.gemini_available():
-        return _fallback_advice(item, tech, chip)
+HOLDINGS_PER_CALL = 5   # 一次 Gemini 呼叫分析幾檔持倉 (2026-12-12: 原本每檔一次, 15 檔就 15 次)
 
+
+def _holding_block(item: Dict, tech: Dict, chip: Dict, news: List[Dict]) -> str:
+    """單檔持倉的資料段落 (給批次 prompt 用)。"""
     sid = item["stock_id"]
     name = item.get("name", "")
     ep = item.get("entry_price")
     cur = tech.get("current", 0)
-
     inst = chip.get("institutional", {}) or {}
     fi = inst.get("Foreign_Investor", {}) or {}
     it = inst.get("Investment_Trust", {}) or {}
     margin = chip.get("margin", {}) or {}
-
     ep_str = f"進場 {ep}" if ep else "未填進場價"
     roi_str = ""
-    if ep and ep > 0:
-        roi = (cur / ep - 1) * 100
-        roi_str = f"投報率 {roi:+.2f}%"
-
+    if ep and ep > 0 and cur:
+        roi_str = f"投報率 {(cur / ep - 1) * 100:+.2f}%"
     news_str = ""
     if news:
-        news_str = "\n  最近新聞:\n" + "\n".join(
-            f"    - {n['title']} [{n['publisher']}]" for n in news[:3]
-        )
-
-    prompt = f"""你是台股專業券商分析師, 客戶持有 {sid} {name}, 請給每日交易建議.
-
-【持倉狀況】
-  {ep_str}
-  現價 {cur} {roi_str}
-
-【技術面】
+        news_str = "\n  最近新聞:\n" + "\n".join(f"    - {n['title']} [{n['publisher']}]" for n in news[:3])
+    return f"""### {sid} {name}
+  {ep_str} · 現價 {cur} {roi_str}
   今日 {tech.get('today_pct',0):+.2f}% / 5日 {tech.get('pct_5d',0):+.2f}% / 20日 {tech.get('pct_20d',0):+.2f}%
-  MA: {tech.get('ma_status','—')}
-  KD: K={tech.get('kd_k')} D={tech.get('kd_d')} ({tech.get('kd_signal','')})
-  MACD: {tech.get('macd_signal','')}
-  量比 {tech.get('vol_ratio',1)}x
+  MA: {tech.get('ma_status','—')} · KD: K={tech.get('kd_k')} D={tech.get('kd_d')} ({tech.get('kd_signal','')}) · MACD: {tech.get('macd_signal','')} · 量比 {tech.get('vol_ratio',1)}x
+  外資 5 日 {fi.get('5d_total_lots', (fi.get('5d_total',0) or 0)/1000.0) or 0:+,.0f} 張 (連 {fi.get('consecutive_days',0)} 天) · 投信 5 日 {it.get('5d_total_lots', (it.get('5d_total',0) or 0)/1000.0) or 0:+,.0f} 張 · 融資 30 日 {(margin.get('融資30日變化%') or 0):+.1f}%{news_str}"""
 
-【籌碼面】
-  外資 5 日累計 {fi.get('5d_total_lots', (fi.get('5d_total',0) or 0)/1000.0) or 0:+,.0f} 張, 連續 {fi.get('consecutive_days',0)} 天
-  投信 5 日累計 {it.get('5d_total_lots', (it.get('5d_total',0) or 0)/1000.0) or 0:+,.0f} 張
-  融資 30 日變化 {(margin.get('融資30日變化%') or 0):+.1f}%
-{news_str}
 
-請以嚴格 JSON 格式回應 (不加 markdown), 包含:
+def _gemini_batch_advice(entries: List[Dict]) -> Dict[str, Dict]:
+    """一次分析多檔持倉 (entries: [{item, tech, chip, news}]), 回 {stock_id: advice}。
+    沒回到的股票由呼叫端改用規則式備案。"""
+    try:
+        from radar.analysis import ai_analyzer as _ai
+    except ImportError:
+        return {}
+    if not entries or not _ai.gemini_available():
+        return {}
+    blocks = "\n\n".join(_holding_block(e["item"], e["tech"], e["chip"], e["news"]) for e in entries)
+    prompt = f"""你是台股專業券商分析師, 客戶持有下面 {len(entries)} 檔股票, 請逐檔給每日交易建議.
+
+{blocks}
+
+請以嚴格 JSON 陣列回應 (不加 markdown), 每檔一個物件, 欄位:
+  - stock_id: 股票代號 (照上面的代號)
   - action: "持有" / "加碼" / "減碼" / "出清"
   - confidence: 0-100 (對 action 判斷的信心)
   - target_short: 短期目標價 (1 週合理價)
@@ -235,41 +227,46 @@ def _gemini_holding_advice(item: Dict, tech: Dict, chip: Dict, news: List[Dict])
   - stop_loss: 建議停損價
   - reason: 1-2 句具體理由 (技術 + 籌碼 + 新聞 綜合)
   - risks: 主要風險 (一句)
-  - next_day_up_prob: 隔日上漲機率 (0-100)
-
-範例:
-{{"action":"持有","confidence":72,"target_short":625,"target_mid":660,"stop_loss":580,"reason":"站穩 MA20 量比 1.3 加上外資轉買, 動能仍在","risks":"美股盤前若大跌可能拖累","next_day_up_prob":58}}
+  - next_day_up_prob: 隔日上漲機率 (0-100; 一般約 50, 只有證據明確才明顯偏離)
 """
-
     try:
-        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
-        genai.configure(api_key=_ai.get_gemini_key())
-        m = genai.GenerativeModel("gemini-2.5-flash")
-        resp = m.generate_content(
+        from radar.analysis import gemini_client as genai
+        resp = genai.GenerativeModel().generate_content(
             prompt,
-            generation_config={
-                "temperature": 0.3,
-                "max_output_tokens": 600 + 4096,
-                "response_mime_type": "application/json",
-            },
+            generation_config={"temperature": 0.3, "max_output_tokens": 600 * len(entries) + 4096,
+                               "response_mime_type": "application/json"},
             safety_settings=_ai.get_safety_settings(),
         )
-        text = (resp.text or "").strip()
-        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.MULTILINE)
-        d = json.loads(text)
-        return {
-            "action": str(d.get("action", "持有")),
-            "confidence": int(d.get("confidence", 50) or 50),
-            "target_short": float(d.get("target_short") or 0) or None,
-            "target_mid": float(d.get("target_mid") or 0) or None,
-            "stop_loss": float(d.get("stop_loss") or 0) or None,
-            "reason": str(d.get("reason", "")),
-            "risks": str(d.get("risks", "")),
-            "next_day_up_prob": int(d.get("next_day_up_prob", 50) or 50),
-        }
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (resp.text or "").strip(), flags=re.MULTILINE)
+        data = json.loads(text)
+        if isinstance(data, dict):
+            data = [data]
+        out: Dict[str, Dict] = {}
+        for d in data if isinstance(data, list) else []:
+            sid = str(d.get("stock_id", "")).strip().upper()
+            if not sid:
+                continue
+            out[sid] = {
+                "action": str(d.get("action", "持有")),
+                "confidence": int(d.get("confidence", 50) or 50),
+                "target_short": float(d.get("target_short") or 0) or None,
+                "target_mid": float(d.get("target_mid") or 0) or None,
+                "stop_loss": float(d.get("stop_loss") or 0) or None,
+                "reason": str(d.get("reason", "")),
+                "risks": str(d.get("risks", "")),
+                "next_day_up_prob": int(d.get("next_day_up_prob", 50) or 50),
+                "source": "ai",
+            }
+        return out
     except Exception as e:
-        print(f"[holdings] Gemini failed for {sid}: {e}", flush=True)
-        return _fallback_advice(item, tech, chip)
+        print(f"[holdings] Gemini batch failed ({[e_['item']['stock_id'] for e_ in entries]}): {e}", flush=True)
+        return {}
+
+
+def _gemini_holding_advice(item: Dict, tech: Dict, chip: Dict, news: List[Dict]) -> Dict:
+    """單檔版 (相容舊呼叫): 內部走批次函式。"""
+    got = _gemini_batch_advice([{"item": item, "tech": tech, "chip": chip, "news": news}])
+    return got.get(str(item["stock_id"]).upper()) or _fallback_advice(item, tech, chip)
 
 
 def _fallback_advice(item: Dict, tech: Dict, chip: Dict) -> Dict:
@@ -313,13 +310,15 @@ def _fallback_advice(item: Dict, tech: Dict, chip: Dict) -> Dict:
         "reason": f"技術 score {score} (rule-based 無 Gemini)",
         "risks": "—",
         "next_day_up_prob": min(max(50 + score * 5, 25), 75),
+        # 2026-12-12: 標記來源, holdings_tracker 的 AI 準確率只算 source == "ai" 的紀錄
+        "source": "rule",
     }
 
 
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
-def _analyze_one(item: Dict) -> Optional[Dict]:
+def _analyze_one(item: Dict, with_ai: bool = True) -> Optional[Dict]:
     sid = item.get("stock_id", "")
     if not sid:
         return None
@@ -350,8 +349,8 @@ def _analyze_one(item: Dict) -> Optional[Dict]:
         news = _fetch_news(sid, name)
     except Exception:
         news = []
-    # gemini
-    advice = _gemini_holding_advice(item, tech, chip, news)
+    # gemini (with_ai=False: 先收集資料, 由 analyze_all_holdings 批次一起問)
+    advice = _gemini_holding_advice(item, tech, chip, news) if with_ai else None
 
     return {
         "stock_id": sid,
@@ -369,6 +368,7 @@ def _analyze_one(item: Dict) -> Optional[Dict]:
         },
         "news": news,
         "advice": advice,
+        "_raw": {"item": item, "tech": tech, "chip": chip, "news": news},
     }
 
 
@@ -378,8 +378,9 @@ def analyze_all_holdings(max_workers: int = 5) -> List[Dict]:
     if not items:
         return []
     out: List[Dict] = []
+    # 1) 平行抓行情 / 籌碼 / 新聞 (不打 AI)
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futures = [ex.submit(_analyze_one, item) for item in items]
+        futures = [ex.submit(_analyze_one, item, False) for item in items]
         for f in as_completed(futures):
             r = f.result()
             if r:
@@ -387,4 +388,13 @@ def analyze_all_holdings(max_workers: int = 5) -> List[Dict]:
     # 維持原始 holdings 順序
     order = {it["stock_id"]: i for i, it in enumerate(items)}
     out.sort(key=lambda x: order.get(x["stock_id"], 999))
+    # 2) AI 建議: 每 HOLDINGS_PER_CALL 檔一次呼叫 (2026-12-12: 原本每檔一次, 而且 5 檔並行打, 很容易撞到每分鐘上限)
+    for i in range(0, len(out), HOLDINGS_PER_CALL):
+        group = out[i:i + HOLDINGS_PER_CALL]
+        got = _gemini_batch_advice([r["_raw"] for r in group])
+        for r in group:
+            raw = r["_raw"]
+            r["advice"] = got.get(str(r["stock_id"]).upper()) or _fallback_advice(raw["item"], raw["tech"], raw["chip"])
+    for r in out:
+        r.pop("_raw", None)
     return out

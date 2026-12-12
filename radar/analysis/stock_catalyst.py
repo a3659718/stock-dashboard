@@ -225,10 +225,11 @@ def _gemini_batch_catalysts(payload: List[Dict], market: str = "TW",
     blocks_text = "\n\n".join(blocks)
     prompt = f"""你是專業{market_label}分析師。下面有 {len(payload)} 檔今日熱門股，請為每檔列出 **1-2 句具體上漲催化劑** (產品 / 客戶 / 訂單 / 法說 / 政策 / 政治事件 / 產業利多 等)。
 
-如果新聞中找不到明顯催化劑，根據公司主業推測「市場可能反應的題材」(例如 AI 伺服器需求、低軌衛星布局、無人機題材、半導體供應鏈位置等)。**不要寫「無催化劑」之類的廢話，盡量給有資訊量的內容。**
+催化劑必須來自下面列的新聞。新聞裡找不到明顯催化劑時，可以根據公司主業寫市場可能反應的題材，但**一定要用「推測：」開頭**，
+而且不可以寫出新聞裡沒有的具體客戶、訂單或數字 (讀者會把它當成事實)。
 
-請用嚴格 JSON 格式回應，key 是 stock_id，value 是 1-2 句中文催化劑。範例:
-{{"2330": "AI 伺服器訂單湧入，1nm 製程即將量產帶動法人上修目標價", "6669": "緯穎 AI 伺服器接獲 Meta 大單，估值重估"}}
+請用嚴格 JSON 格式回應，key 是 stock_id，value 是 1-2 句中文。格式範例:
+{{"代號A": "依新聞寫的具體催化劑", "代號B": "推測：依主業推測的可能題材"}}
 
 不要加任何前後 markdown，只回 JSON。
 
@@ -257,7 +258,29 @@ def _gemini_batch_catalysts(payload: List[Dict], market: str = "TW",
         return {str(k): str(v) for k, v in data.items()}
     except Exception as e:
         # 容錯：解析失敗就回空，不讓整個推播 fail
+        print(f"[stock_catalyst] Gemini batch failed ({len(payload)} 檔): {e}", flush=True)
         return {}
+
+
+# 同一次執行內的催化劑快取 (2026-12-12): 台股盤後會呼叫兩次 compute_strong_sectors、開盤時熱門題材與強勢族群
+# 也常有同一批股票 → 同一檔 30 分鐘內不重問 Gemini, 只問還沒有結果的。
+_CAT_CACHE: Dict[tuple, tuple] = {}
+_CAT_TTL_SEC = 30 * 60
+
+
+def _cat_cache_get(market: str, sid: str) -> Optional[str]:
+    import time as _t
+    hit = _CAT_CACHE.get((market, sid))
+    if hit and _t.time() - hit[0] < _CAT_TTL_SEC:
+        return hit[1]
+    return None
+
+
+def _cat_cache_put(market: str, items: Dict[str, str]) -> None:
+    import time as _t
+    now = _t.time()
+    for sid, txt in items.items():
+        _CAT_CACHE[(market, str(sid))] = (now, txt)
 
 
 # ---------------------------------------------------------------------------
@@ -293,10 +316,17 @@ def annotate_picks_with_catalysts(picks_data: List[Dict], market: str = "TW") ->
             "_news_list": news[:8],
         })
 
-    # 嘗試 Gemini 批次
-    catalysts = _gemini_batch_catalysts(payload, market=market)
-    if catalysts:
+    # 嘗試 Gemini 批次 (已在本次執行問過的股票直接用快取, 只問新的)
+    cached = {s["stock_id"]: _cat_cache_get(market, s["stock_id"]) for s in payload}
+    todo = [s for s in payload if cached.get(s["stock_id"]) is None]
+    fresh = _gemini_batch_catalysts(todo, market=market) if todo else {}
+    if fresh:
+        _cat_cache_put(market, fresh)
+    catalysts = {sid: txt for sid, txt in cached.items() if txt is not None}
+    catalysts.update(fresh)
+    if len(catalysts) >= len(payload):
         return catalysts
+    # 有股票沒拿到 AI 結果 (Gemini 失敗 / 漏回) → 只對那幾檔用新聞備案, 已有的保留
 
     # Fallback: 用關鍵字 sentiment 挑最相關新聞並標 利多 / 利空 / 中性
     fallback: Dict[str, str] = {}
@@ -325,4 +355,5 @@ def annotate_picks_with_catalysts(picks_data: List[Dict], market: str = "TW") ->
             fallback[sid] = f"📉 注意利空：{title} {tag}"
         else:
             fallback[sid] = f"📰 {title}"
+    fallback.update(catalysts)  # AI / 快取有結果的優先
     return fallback
