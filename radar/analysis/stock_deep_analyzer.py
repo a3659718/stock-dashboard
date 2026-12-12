@@ -130,7 +130,7 @@ def _gemini_summarize_announcements(stock_id: str, items: List[Dict],
         "若沒明顯重要事件, 回 「近期無重大訊息」."
     )
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel(model)
         resp = m.generate_content(

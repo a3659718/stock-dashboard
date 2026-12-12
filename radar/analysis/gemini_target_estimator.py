@@ -96,7 +96,7 @@ def estimate_target(symbol: str, current_price: float,
 
     try:
         from radar.analysis import ai_analyzer as _ai
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel(model)
 

@@ -580,46 +580,16 @@ def main() -> int:
         return 4
     print(f"")
 
-    # 實測 Gemini API key 有效性
-    print(f"=== Gemini API Test ===")
+    # Gemini: 只檢查設定, 不再每次實打一次 API (2026-12-12)
+    # 原本每個 run 都先問 Gemini「2+3 等於多少」測 key —— 盤中監控一天跑 ~42 次, 等於每天
+    # 白白用掉 ~42 次額度 (約佔全部 AI 呼叫的 4 成)。key 有沒有效改由每日 heartbeat 檢查一次,
+    # 實際呼叫失敗也會在本次執行結束時的「[gemini] 本次執行呼叫 N 次 (失敗 M)」看到。
+    print(f"=== Gemini ===")
     if gemini_ok:
-        try:
-            import google.generativeai as genai
-            genai.configure(api_key=os.environ["GEMINI_API_KEY"])
-            test_model = genai.GenerativeModel("gemini-2.5-flash")
-            # 帶 safety_settings 避免 finish_reason=2 (SAFETY) 假警報
-            try:
-                safety = ai_analyzer.get_safety_settings()
-            except Exception:
-                safety = None
-            test_resp = test_model.generate_content(
-                "What is 2 plus 3? Answer with just the number.",
-                generation_config={"max_output_tokens": 20 + 4096, "temperature": 0},
-                safety_settings=safety,
-            )
-            # 不直接用 .text (會 raise), 改檢查 candidates
-            cands = getattr(test_resp, "candidates", []) or []
-            if cands:
-                cand = cands[0]
-                fr = getattr(cand, "finish_reason", None)
-                # finish_reason: 1=STOP, 2=SAFETY, 3=MAX_TOKENS, 4=RECITATION
-                if fr in (1, "STOP", None):
-                    try:
-                        text = test_resp.text.strip()
-                        print(f"✓ Gemini test call OK: {text[:50]}")
-                    except Exception:
-                        print(f"✓ Gemini API 回應正常 (finish={fr}, 但 text 取不到, 可忽略)")
-                elif fr == 2 or fr == "SAFETY":
-                    print(f"⚠️ Gemini 測試被 safety filter 擋 (finish=2), API key 仍有效, 推播功能不受影響")
-                else:
-                    print(f"⚠️ Gemini finish_reason={fr}, 可能 quota 或其他, 但 key 有效")
-            else:
-                print(f"⚠️ Gemini 無 candidate 回應 — key 可能有問題")
-        except Exception as e:
-            print(f"✗ Gemini test failed: {type(e).__name__}: {e}")
-            print(f"  → 可能是 key 無效、quota 用光、或網路問題")
+        from radar.analysis import gemini_client as _gc
+        print(f"✓ GEMINI_API_KEY set · 模型 {_gc.model_name()} (額度用完 / 型號不存在時自動改用 {_gc.FALLBACK_MODEL})")
     else:
-        print("⊘ skipped (no GEMINI_API_KEY)")
+        print("⊘ 沒有 GEMINI_API_KEY, AI 段落改用規則式內容")
     print(f"ai_analyzer.gemini_available(): {ai_analyzer.gemini_available()}")
     print(f"=======================\n")
 

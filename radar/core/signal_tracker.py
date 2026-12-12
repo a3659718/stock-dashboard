@@ -699,6 +699,34 @@ def accuracy_summary(signal_type: Optional[str] = None,
     }
 
 
+def ai_probability_calibration(lookback_days: int = 60,
+                                signal_type: str = "next_day_breakout") -> Dict:
+    """AI 給的「隔日上漲機率」準不準 (2026-12-12)。
+
+    只看 extras.picked_by == "ai" 且有 up_prob 的已驗收紀錄:
+      avg_prob = AI 平均說會漲的機率, hit_pct = 實際上漲比例。
+    兩者差很多 (例如 AI 平均說 70%、實際只有 48%) = AI 的機率數字不可信。
+    """
+    today_tpe = (dt.datetime.utcnow() + dt.timedelta(hours=8)).date()
+    cutoff_str = (today_tpe - dt.timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    probs, hits = [], 0
+    for r in load_records():
+        ex = r.get("extras") or {}
+        if (r.get("signal_type") != signal_type or r.get("hit") is None
+                or ex.get("picked_by") != "ai" or ex.get("up_prob") is None
+                or r.get("predicted_at", "0") < cutoff_str):
+            continue
+        try:
+            probs.append(float(ex["up_prob"]))
+        except (TypeError, ValueError):
+            continue
+        hits += 1 if r.get("hit") else 0
+    n = len(probs)
+    return {"n": n,
+            "avg_prob": round(sum(probs) / n, 1) if n else None,
+            "hit_pct": round(hits / n * 100, 1) if n else None}
+
+
 def fmt_accuracy_block(signal_types: Optional[List[str]] = None,
                         lookback_days: int = 30) -> str:
     """格式化「本月各訊號準確率」一段給推播末用."""
@@ -721,6 +749,15 @@ def fmt_accuracy_block(signal_types: Optional[List[str]] = None,
             label = SIGNAL_LABELS.get(st, st)
             mark = "🟢" if s["pct"] and s["pct"] >= 60 else ("🟡" if s["pct"] and s["pct"] >= 40 else "🔴")
             lines.append(f"  {mark} {label}: {s['hit']}/{s['n']} ({s['pct']}%)")
+    try:
+        cal = ai_probability_calibration(lookback_days=max(lookback_days, 60))
+        if cal["n"] >= 5:
+            gap = cal["avg_prob"] - cal["hit_pct"]
+            verdict = "大致可信" if abs(gap) <= 10 else ("偏樂觀" if gap > 0 else "偏保守")
+            lines.append(f"  🤖 AI 隔日上漲機率: 平均說 {cal['avg_prob']:.0f}% · 實際 {cal['hit_pct']:.0f}%"
+                         f" (n={cal['n']}, {verdict})")
+    except Exception as e:
+        print(f"[signal_tracker] ai calibration fail: {e}", flush=True)
     if not lines:
         return ""
     return "\n".join([f"<b>近 {lookback_days} 天訊號表現</b>"] + lines)

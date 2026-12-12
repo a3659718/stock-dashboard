@@ -1676,7 +1676,9 @@ def fmt_tw_close_analysis(data: dict) -> str:
     next_day = data.get("next_day_picks") or []
     if next_day:
         lines.append("")
-        lines.append("------ 隔日上漲機率高 (Top 3) ------")
+        _by_rule = all(d.get("picked_by") == "rule" for d in next_day[:3])
+        lines.append("------ 隔日上漲候選 (Top 3"
+                     + (", 規則篩選" if _by_rule else ", AI 挑選") + ") ------")
         for d in next_day[:3]:
             sid = d.get("stock_id", "")
             name = d.get("name", "")
@@ -1692,7 +1694,11 @@ def fmt_tw_close_analysis(data: dict) -> str:
                 # 原本硬接 "+" 印成 "預期 +-1.20%"。
                 head += f"  {_fmt_num(cur)} ({_safe_pct(today)})"
             lines.append(head)
-            lines.append(f"     上漲機率 <b>{_esc(up_prob)}%</b> · 預期 {_safe_pct(target)}")
+            # 2026-12-12: AI 沒回應時的規則式備案沒有機率可言 → 不再印編出來的「上漲機率」
+            if d.get("picked_by") == "rule" or d.get("up_prob") is None:
+                lines.append(f"     規則篩選 (量縮整理型態分 {_esc(d.get('score', '—'))}) · AI 暫時無回應")
+            else:
+                lines.append(f"     AI 估隔日上漲機率 <b>{_esc(up_prob)}%</b> · 預期 {_safe_pct(target)}")
             if reason:
                 lines.append(f"     {_esc(reason)}")
 

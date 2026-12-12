@@ -237,7 +237,7 @@ def _gemini_batch_catalysts(payload: List[Dict], market: str = "TW",
 {blocks_text}"""
 
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel(model)
         resp = m.generate_content(

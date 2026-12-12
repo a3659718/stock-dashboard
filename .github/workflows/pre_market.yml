@@ -88,6 +88,7 @@ jobs:
           DISPATCH_SOURCE: ${{ github.event.inputs.source }}
           STALE_GUARD: ${{ vars.STALE_GUARD || '1' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}  # 選填: 換 Gemini 型號 (預設 gemini-3.8-flash)
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           FINNHUB_TOKEN: ${{ secrets.FINNHUB_TOKEN }}
           # monitor_state 跨 run 保存 (去重/冷卻/上限) — 缺這兩個所有去重都會失效

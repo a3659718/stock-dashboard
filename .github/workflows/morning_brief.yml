@@ -73,6 +73,7 @@ jobs:
           DISPATCH_SOURCE: ${{ github.event.inputs.source }}
           STALE_GUARD: ${{ vars.STALE_GUARD || '1' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}  # 選填: 換 Gemini 型號 (預設 gemini-3.8-flash)
           # monitor_state 跨 run 保存 (去重/冷卻/上限) — 缺這兩個所有去重都會失效
           GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
           GOOGLE_SHEETS_ID: ${{ secrets.GOOGLE_SHEETS_ID }}

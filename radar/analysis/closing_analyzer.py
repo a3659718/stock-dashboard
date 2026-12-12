@@ -195,12 +195,13 @@ def _gemini_finalize_dumping(cands: List[Dict], top_n: int) -> List[Dict]:
         f"並給每檔一句具體理由 + 信心度 (0-100).\n\n"
         f"判斷重點: (1) 連續賣超 + (2) 放量下跌 + (3) 投信跟賣 + (4) 融資反向增加.\n\n"
         f"用嚴格 JSON 回 [{{stock_id, reason, confidence}}], 不要 markdown.\n\n"
-        f"範例: [{{\"stock_id\":\"3017\",\"reason\":\"外資賣8000張連7天且量比1.8放量下跌\",\"confidence\":82}}]\n\n"
+        # 2026-12-12: 範例只示範格式, 不給具體信心數字 (避免模型照抄 82 附近)
+        f"格式範例: [{{\"stock_id\":\"代號\",\"reason\":\"一句具體籌碼理由\",\"confidence\":整數0到100}}]\n\n"
         f"候選:\n" + "\n".join(blocks)
     )
 
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel("gemini-2.5-flash")
         resp = m.generate_content(
@@ -434,13 +435,16 @@ def _gemini_finalize_breakout(cands: List[Dict], top_n: int) -> List[Dict]:
         f"  - 距離 MA20 太遠 (>5%) 反而是已噴, 不選\n"
         f"  - 5/20 日漲跌幅在合理範圍 (沒漲過頭也沒崩盤)\n\n"
         f"用嚴格 JSON 回 [{{stock_id, up_prob, target_pct, reason}}], 不加 markdown.\n\n"
-        f"範例: [{{\"stock_id\":\"2330\",\"up_prob\":72,\"target_pct\":1.8,"
-        f"\"reason\":\"連續5日量縮整理在 MA20 附近, 今日放量收紅突破短期高\"}}]\n\n"
+        # 2026-12-12: 原本範例直接寫 up_prob 72 / target_pct 1.8 → 模型很容易照抄這個數字附近 (錨定效應)。
+        # 改成只示範格式; 並要求機率保守 (歷史上這類訊號隔日收紅率約五成上下)。
+        f"up_prob 請保守估計: 一般隔日收紅機率約 50%, 只有證據很強才給 65 以上, 不要每檔都給高分。\n"
+        f"格式範例: [{{\"stock_id\":\"代號\",\"up_prob\":整數,\"target_pct\":小數,"
+        f"\"reason\":\"一句理由\"}}]\n\n"
         f"候選:\n" + "\n".join(blocks)
     )
 
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel("gemini-2.5-flash")
         resp = m.generate_content(
@@ -469,6 +473,8 @@ def _gemini_finalize_breakout(cands: List[Dict], top_n: int) -> List[Dict]:
                 "up_prob": int(d.get("up_prob", 50) or 50),
                 "target_pct": float(d.get("target_pct", 1.0) or 1.0),
                 "reason": str(d.get("reason", "")),
+                "picked_by": "ai",
+                "score": base.get("score"),
             })
         return out
     except Exception as e:
@@ -486,8 +492,12 @@ def _fallback_breakout(cands: List[Dict], top_n: int) -> List[Dict]:
             "name": c["name"],
             "current": m.get("current"),
             "today_pct": m.get("today_pct"),
-            "up_prob": min(int(c["score"] * 7), 88),
-            "target_pct": 1.5,
+            # 2026-12-12: 原本這裡用 score×7 編一個「上漲機率」、目標固定 +1.5%, 推播長得跟 AI 版一模一樣,
+            # 使用者分不出來。規則式沒有機率可言 → 留空, 推播改顯示「規則篩選」。
+            "up_prob": None,
+            "target_pct": None,
+            "picked_by": "rule",
+            "score": c.get("score"),
             "reason": (
                 f"{'量縮' if m['vol_compression'] < 0.85 else '量平'}橫盤"
                 f"({m['range_compression']:.2f}), "

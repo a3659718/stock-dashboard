@@ -345,6 +345,22 @@ python -m unittest discover -s scripts -p test_dashboard_ui.py   # 真實 Stream
 
 ## 更新紀錄
 
+### 2026-12-12
+- **Gemini 換成現行模型與 SDK**（新 `radar/analysis/gemini_client.py`，全專案 23 個模組統一走這裡）：
+  原本寫死的 `gemini-2.5-flash` 已於 2026-12-01 被 Google 停用、請求被自動轉給較小的 `gemini-3.5-flash-lite`；
+  原本用的 `google-generativeai` 套件 2025-11-30 已停止維護。現在用 `google-genai`，預設 `gemini-3.8-flash`，
+  額度用完（429）或型號不存在（404）自動改用 `gemini-3.5-flash-lite`，5xx 重試一次；每次執行結束在 log 印出
+  「[gemini] 本次執行呼叫 N 次（失敗 M）」。想換型號：GitHub → Settings → Secrets and variables → Actions →
+  Variables 新增 `GEMINI_MODEL`（例如 `gemini-4-hydrogen`），不用改程式。
+- **省下約 4 成 AI 用量**：每個推播 run 開頭都會先問 Gemini「2+3 等於多少」測 key，盤中監控一天約 42 次 → 拿掉，
+  改由每日健康日報檢查一次（日報也會顯示實際回應的型號、是否在用備援）。
+- **AI 數字和規則式備案分開標示**：盤後「隔日上漲」原本在 Gemini 失敗時用規則分數 ×7 編一個「上漲機率」、
+  目標固定 +1.5%，跟 AI 版長得一模一樣；現在備案只標「規則篩選」不給機率，AI 版標「AI 估隔日上漲機率」。
+  提示詞拿掉具體數字範例（原本範例寫 72%、82%，模型容易照抄）。
+- **AI 準不準開始有紀錄**：隔日上漲紀錄多存「AI 或規則挑的」與 AI 給的機率，推播末的「近 30 天訊號表現」累積滿 5 筆後
+  會多一行「AI 隔日上漲機率：平均說 X% · 實際 Y%」；美股時段的 AI 台股潛力股 Top 5 也開始記錄並驗收 5 日漲跌。
+- 測試 `test_schedule_guard` 原本週末 / 假日跑會失敗（休市判斷），已固定成開盤日。
+
 ### 2026-12-10
 - **推播改成適合手機閱讀**（新 `radar/notify/mobile_layout.py`，`notifier.send_message` 送出前一律套用，
   所有模板都適用）：超過約 2 行寬的長行在「·」「|」處重新斷行、項目不被拆開；`------ 標題 ------` 改成粗體「▍標題」；

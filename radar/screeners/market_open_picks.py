@@ -481,7 +481,7 @@ def _gemini_close_reasoning(tw_themes: pd.DataFrame, jp_pct: float, kr_pct: floa
 結尾加「以上分析僅供參考，不構成投資建議」。"""
 
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel(model)
         resp = m.generate_content(
@@ -596,8 +596,13 @@ def get_tw_close_analysis() -> Dict:
                     evaluate_after_days=1,
                     # 盤後 15:03 推的, cur 就是【當天收盤】→ asof = 推播日 (預設),
                     # 驗收抓下一個交易日收盤, 正好對應「隔日上漲」這個訊號的定義。
+                    # picked_by / up_prob (2026-12-12): 分得出 AI 挑的還是規則式備案, 並保留 AI 給的機率
+                    # → signal_tracker.ai_probability_calibration() 可以比對「AI 說幾 %」vs「實際幾 %」。
                     extras={"score": d.get("score"), "market": "TW",
-                            "source": "盤後隔日上漲 Top 3"},
+                            "source": "盤後隔日上漲 Top 3"
+                                      + (" (AI)" if d.get("picked_by") == "ai" else " (規則)"),
+                            "picked_by": d.get("picked_by") or "unknown",
+                            "up_prob": d.get("up_prob")},
                 )
         # 3. 避開訊號 → 3 日跌
         for d in avoid_picks[:5]:
@@ -673,7 +678,7 @@ def _gemini_one_line_why(twii_pct: float, jp_pct: float, kr_pct: float,
             "再用 1 句話 (≤ 30 中文字) 點出「明日盯什麼」. 直接給 2 行內容, "
             "不要 markdown / 不要前後贅述."
         )
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel(model)
         resp = m.generate_content(
@@ -839,6 +844,17 @@ def get_us_open_picks(top_sectors_n: int = 3, picks_per_sector: int = 3,
     except Exception as e:
         print(f"[market_open_picks] potential_picker failed: {e}", flush=True)
         potential_picks = []
+    # 記帳 (2026-12-12): 這 5 檔是 Gemini 挑的 (含目標價 / 停損), 原本完全沒有驗收紀錄,
+    # SIGNAL_LABELS 雖然有 "potential_pick" 但從來沒人寫入。台股此時已收盤 → 價格是前一交易日收盤。
+    if potential_picks:
+        try:
+            from radar.core import pick_review as _pr_pp
+            _n_pp = _pr_pp.record_picks(
+                "potential_pick", potential_picks, market="TW",
+                source="美股時段 AI 台股潛力股", price_is_last_close=True, evaluate_after_days=5)
+            print(f"[market_open_picks] 記錄 {_n_pp} 檔 AI 潛力股待驗收", flush=True)
+        except Exception as _e:
+            print(f"[market_open_picks] record potential picks failed (non-fatal): {_e}", flush=True)
 
     # 美股版萌芽 sector (RS vs SPY 突破 + 成員放量背離)
     us_emerging = []
@@ -901,7 +917,7 @@ def _gemini_us_close_reasoning(sectors_df: pd.DataFrame, spy_pct: float,
         "全文 ≤ 250 字, 不要前後贅述."
     )
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel(model)
         resp = m.generate_content(
@@ -1006,7 +1022,7 @@ def _gemini_recommend_tw_after_us(beneficiaries: Dict, model: str = "gemini-2.5-
             "{\"2330\": \"AI 晶片需求帶動先進製程訂單\"}\n"
             "不要前後贅述, 只回 JSON."
         )
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel(model)
         resp = m.generate_content(
@@ -1049,7 +1065,7 @@ def _gemini_holiday_reasoning(spy_pct: float, qqq_pct: float, dia_pct: float,
         "全文 ≤ 200 字."
     )
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel(model)
         resp = m.generate_content(
@@ -1219,7 +1235,7 @@ def get_weekend_recap_summary() -> Dict:
     try:
         from radar.analysis import ai_analyzer as _ai
         if _ai.gemini_available():
-            import google.generativeai as genai
+            from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
             genai.configure(api_key=_ai.get_gemini_key())
             news = base.get("news") or []
             news_titles = "\n".join(

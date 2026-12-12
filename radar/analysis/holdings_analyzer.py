@@ -242,7 +242,7 @@ def _gemini_holding_advice(item: Dict, tech: Dict, chip: Dict, news: List[Dict])
 """
 
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel("gemini-2.5-flash")
         resp = m.generate_content(

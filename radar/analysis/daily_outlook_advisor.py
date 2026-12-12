@@ -131,7 +131,7 @@ def _gemini_predict(market: str, snapshot: Dict) -> Dict:
         from radar.analysis import ai_analyzer
         if not ai_analyzer.gemini_available():
             return {}
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         # Bug fix: 這是全 repo 唯一一處建 GenerativeModel 前沒有自己 configure() 的地方,
         # 目前能跑是因為 scripts/market_open_alert.py 在 slot 分派前就已全域 configure 過
         # (隱性耦合)。那段診斷碼一旦被移掉或改成條件執行, 08:30 的「🎯 走勢預測」會整段

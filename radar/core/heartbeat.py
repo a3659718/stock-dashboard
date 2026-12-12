@@ -60,7 +60,7 @@ def _probe_gemini() -> Tuple[bool, str]:
         from radar.analysis import ai_analyzer
         if not ai_analyzer.gemini_available():
             return False, "Gemini 未設定 / 套件未安裝"
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=ai_analyzer.get_gemini_key())
         model = genai.GenerativeModel("gemini-2.5-flash")
         resp = model.generate_content(
@@ -69,8 +69,11 @@ def _probe_gemini() -> Tuple[bool, str]:
             safety_settings=ai_analyzer.get_safety_settings(),
         )
         text = (getattr(resp, "text", "") or "").strip()
+        _m = getattr(resp, "model", "") or ""
+        if _m and _m != genai.model_name():
+            return True, f"OK, 但主模型不可用 → 用備援 {_m} (額度用完或型號已停用)"
         if text:
-            return True, f"OK ({text[:30]!r})"
+            return True, f"OK · {_m or genai.model_name()}"
         cands = getattr(resp, "candidates", []) or []
         if cands:
             fr = getattr(cands[0], "finish_reason", None)

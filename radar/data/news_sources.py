@@ -409,7 +409,7 @@ def _gemini_translate_batch(titles: List[str]) -> Dict[str, str]:
     if not _ai.gemini_available():
         return {}
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
     except ImportError:
         return {}
 
@@ -602,7 +602,7 @@ def translate_news_titles(news_list, max_items: int = 15):
         + "\n\n用 JSON array 回 (不要 markdown), 順序對應上面 1..N: [\"翻譯1\", \"翻譯2\", ...]"
     )
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel("gemini-2.5-flash")
         resp = m.generate_content(

@@ -20,8 +20,10 @@ from radar.core import clock
 from radar.data import data_sources as ds
 from radar.screeners import tw_screener as tw
 
-# 模型 (Flash 免費版額度大)
-DEFAULT_MODEL = "gemini-2.5-flash"
+# 模型: 統一由 radar/analysis/gemini_client.py 決定 (預設 gemini-3.8-flash, Secrets 可用 GEMINI_MODEL 覆蓋)。
+# 2026-12-12: 原本寫死 gemini-2.5-flash, Google 已於 2026-12-01 停用並自動轉給較小的 3.5-flash-lite。
+from radar.analysis import gemini_client as _gc
+DEFAULT_MODEL = _gc.model_name()
 
 
 # 寬鬆 safety settings — 避免財經/政治/Trump 言論被預設過濾擋下
@@ -46,11 +48,7 @@ def get_gemini_key() -> str:
 def gemini_available() -> bool:
     if not get_gemini_key():
         return False
-    try:
-        import google.generativeai  # noqa
-        return True
-    except Exception:
-        return False
+    return _gc.available()
 
 
 def _get_model(model_name: str = DEFAULT_MODEL):
@@ -68,9 +66,8 @@ def _get_model(model_name: str = DEFAULT_MODEL):
     if not key:
         return None
     try:
-        import google.generativeai as genai
-        genai.configure(api_key=key)
-        return genai.GenerativeModel(model_name, safety_settings=get_safety_settings())
+        _gc.configure(api_key=key)
+        return _gc.GenerativeModel(model_name, safety_settings=get_safety_settings())
     except Exception as e:
         print(f"[ai_analyzer] _get_model 建立失敗: {e}", flush=True)
         return None
@@ -378,9 +375,9 @@ def analyze(stock_meta: Dict, daily: pd.DataFrame, ind: pd.DataFrame,
     if not api_key:
         return False, "尚未設定 GEMINI_API_KEY"
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
     except ImportError:
-        return False, "google-generativeai 套件未安裝，請更新 requirements.txt 後重新部署"
+        return False, "google-genai 套件未安裝，請更新 requirements.txt 後重新部署"
 
     news_df = fetch_stock_news(stock_meta.get("stock_id", ""))
     prompt = build_prompt(stock_meta, daily, ind, inst, margin, news_df, hits, score,
@@ -461,9 +458,9 @@ def analyze_open_picks(market: str, picks_summary: str,
     if not api_key:
         return False, "尚未設定 GEMINI_API_KEY"
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
     except ImportError:
-        return False, "google-generativeai 未安裝"
+        return False, "google-genai 未安裝"
 
     # 市場情緒指數
     fg = ds.fetch_fear_greed()
@@ -544,9 +541,9 @@ def analyze_systemic_crash(crash_data: Dict, model: str = DEFAULT_MODEL) -> Tupl
     if not api_key:
         return False, "尚未設定 GEMINI_API_KEY"
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
     except ImportError:
-        return False, "google-generativeai 未安裝"
+        return False, "google-genai 未安裝"
 
     triggers = crash_data.get("triggers", []) or []
     ctx = crash_data.get("context", {}) or {}
@@ -676,9 +673,9 @@ def analyze_reversal_alerts(reversal_alerts, weak_open_alerts=None,
     if not api_key:
         return False, "尚未設定 GEMINI_API_KEY"
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
     except ImportError:
-        return False, "google-generativeai 未安裝"
+        return False, "google-genai 未安裝"
 
     revs = reversal_alerts or []
     wos = weak_open_alerts or []
@@ -733,9 +730,9 @@ def analyze_chart_image(image_bytes: bytes, extra_note: str = "",
     if not api_key:
         return False, "尚未設定 GEMINI_API_KEY"
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
     except ImportError:
-        return False, "google-generativeai 套件未安裝"
+        return False, "google-genai 套件未安裝"
     prompt = _build_chart_prompt(extra_note=extra_note, fg=fg, market_news=market_news)
     try:
         genai.configure(api_key=api_key)

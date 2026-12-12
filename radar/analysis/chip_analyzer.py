@@ -490,7 +490,7 @@ def analyze_chips_batch(stock_ids: List[str], stock_names: Dict[str, str] = None
 {chr(10).join(blocks)}"""
 
     try:
-        import google.generativeai as genai
+        from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
         genai.configure(api_key=_ai.get_gemini_key())
         m = genai.GenerativeModel(model)
         resp = m.generate_content(

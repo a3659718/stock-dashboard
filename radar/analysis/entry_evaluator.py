@@ -587,7 +587,7 @@ def _ai_verdict(symbol, snap, peers, rs, fund, verdict):
             f"{ctx}"
         )
         try:
-            import google.generativeai as genai
+            from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
             genai.configure(api_key=ai_analyzer.get_gemini_key())
             # Bug fix: gemini-2.0-flash-exp 是已下架的實驗模型 (404 → ai_summary 永遠 None),
             # 且沒帶 safety settings。改用全專案統一的模型與設定。

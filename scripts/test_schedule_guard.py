@@ -43,8 +43,11 @@ class StaleNoticeTests(unittest.TestCase):
         from unittest.mock import patch
         from radar.core import push_dedup
         from radar.notify import notifier
+        from radar.core import holiday_check
         state = set(claimed)
-        with patch.object(push_dedup, "was_claimed_recently", side_effect=lambda s, window_min=0: s in state), \
+        # 固定成「今天有開盤」: 否則週末 / 假日跑這個測試, 休市判斷會讓提醒被略過 → 測試隨日期失敗
+        with patch.object(holiday_check, "is_market_closed_today", return_value=False), \
+             patch.object(push_dedup, "was_claimed_recently", side_effect=lambda s, window_min=0: s in state), \
              patch.object(push_dedup, "force_claim", side_effect=lambda s: state.add(s)), \
              patch.object(notifier, "send_message", return_value=(True, "ok")) as send:
             g.notify_stale_skip("pre_market_815", "GitHub 排程延遲 400 分鐘")

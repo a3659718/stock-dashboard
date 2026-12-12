@@ -424,6 +424,7 @@ jobs:
           DISPATCH_SOURCE: ${{ github.event.inputs.source }}
           STALE_GUARD: ${{ vars.STALE_GUARD || '1' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}  # 選填: 換 Gemini 型號 (預設 gemini-3.8-flash)
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           FINNHUB_TOKEN: ${{ secrets.FINNHUB_TOKEN }}
           # 關鍵: monitor_state (去重 / 冷卻 / 每日上限) 靠 Google Sheets 跨 run 保存。
