@@ -88,6 +88,28 @@ class BatchingTests(unittest.TestCase):
         self.assertEqual(sources["2300"], "ai")
         self.assertTrue(all("_raw" not in r for r in out))
 
+    def test_holdings_batch_bad_field_only_affects_that_field(self):
+        """一檔回 "confidence":"高" 不能讓同批其他股票也退回規則建議 (2026-12-12)。"""
+        from radar.analysis import holdings_analyzer as ha
+        reply = ('[{"stock_id":"2330","action":"持有","confidence":80,"target_short":1100,'
+                 '"stop_loss":980,"next_day_up_prob":55},'
+                 '{"stock_id":"2317","action":"減碼","confidence":"高","target_short":"625~630",'
+                 '"target_mid":"N/A","stop_loss":"1,050.5"}, "垃圾"]')
+
+        class _R:
+            text = reply
+        entries = [{"item": {"stock_id": s, "name": s}, "tech": {"current": 100}, "chip": {}, "news": []}
+                   for s in ("2330", "2317")]
+        with patch("radar.analysis.ai_analyzer.gemini_available", return_value=True), \
+             patch("radar.analysis.gemini_client.GenerativeModel") as GM:
+            GM.return_value.generate_content.return_value = _R()
+            out = ha._gemini_batch_advice(entries)
+        self.assertEqual(set(out), {"2330", "2317"})
+        self.assertEqual(out["2330"]["confidence"], 80)
+        b = out["2317"]
+        self.assertEqual((b["action"], b["confidence"], b["source"]), ("減碼", 50, "ai"))
+        self.assertEqual((b["target_short"], b["target_mid"], b["stop_loss"]), (625.0, None, 1050.5))
+
     def test_ipo_batch_fills_cache(self):
         from radar.alerts import ipo_calendar_alert as ipo
         ipo._IPO_AI_CACHE.clear()

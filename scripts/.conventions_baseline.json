@@ -44,7 +44,7 @@
       "count_as_push  @ scripts/test_schedule_guard.py:61",
       "dates  @ Claude outputs/order_bridge.py:134",
       "db_path  @ Claude outputs/order_bridge.py:115",
-      "error_code  @ scripts/tg_callback_listener.py:412",
+      "error_code  @ scripts/tg_callback_listener.py:419",
       "fear_and_greed  @ radar/data/data_sources.py:631",
       "fmt_limit_up_precursor_msg  @ scripts/test_tg_regressions.py:66",
       "holidays  @ Claude outputs/order_bridge.py:130",

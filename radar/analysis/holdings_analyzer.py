@@ -204,6 +204,22 @@ def _holding_block(item: Dict, tech: Dict, chip: Dict, news: List[Dict]) -> str:
   外資 5 日 {fi.get('5d_total_lots', (fi.get('5d_total',0) or 0)/1000.0) or 0:+,.0f} 張 (連 {fi.get('consecutive_days',0)} 天) · 投信 5 日 {it.get('5d_total_lots', (it.get('5d_total',0) or 0)/1000.0) or 0:+,.0f} 張 · 融資 30 日 {(margin.get('融資30日變化%') or 0):+.1f}%{news_str}"""
 
 
+_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _lenient_num(v) -> Optional[float]:
+    """AI 回的數字欄位轉 float; "625~630" 取第一個數字, "高" / 空值 / ≤0 回 None."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if v > 0 else None
+    m = _NUM_RE.search(str(v).replace(",", ""))
+    if not m:
+        return None
+    x = float(m.group())
+    return x if x > 0 else None
+
+
 def _gemini_batch_advice(entries: List[Dict]) -> Dict[str, Dict]:
     """一次分析多檔持倉 (entries: [{item, tech, chip, news}]), 回 {stock_id: advice}。
     沒回到的股票由呼叫端改用規則式備案。"""
@@ -242,19 +258,23 @@ def _gemini_batch_advice(entries: List[Dict]) -> Dict[str, Dict]:
         if isinstance(data, dict):
             data = [data]
         out: Dict[str, Dict] = {}
+        # 逐檔、逐欄位寬鬆解析 (2026-12-12): 以前整批共用一個 try, 一檔回 "confidence":"高"
+        # 或 "target_short":"625~630" 就讓同批 5 檔全部退回規則建議。現在壞欄位只影響那一欄。
         for d in data if isinstance(data, list) else []:
+            if not isinstance(d, dict):
+                continue
             sid = str(d.get("stock_id", "")).strip().upper()
             if not sid:
                 continue
             out[sid] = {
                 "action": str(d.get("action", "持有")),
-                "confidence": int(d.get("confidence", 50) or 50),
-                "target_short": float(d.get("target_short") or 0) or None,
-                "target_mid": float(d.get("target_mid") or 0) or None,
-                "stop_loss": float(d.get("stop_loss") or 0) or None,
+                "confidence": int(_lenient_num(d.get("confidence")) or 50),
+                "target_short": _lenient_num(d.get("target_short")),
+                "target_mid": _lenient_num(d.get("target_mid")),
+                "stop_loss": _lenient_num(d.get("stop_loss")),
                 "reason": str(d.get("reason", "")),
                 "risks": str(d.get("risks", "")),
-                "next_day_up_prob": int(d.get("next_day_up_prob", 50) or 50),
+                "next_day_up_prob": int(_lenient_num(d.get("next_day_up_prob")) or 50),
                 "source": "ai",
             }
         return out

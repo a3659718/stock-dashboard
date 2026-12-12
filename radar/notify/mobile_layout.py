@@ -128,7 +128,8 @@ def _round_long_floats(chunk: str) -> str:
 
 
 _MD_HEAD = re.compile(r"^(\s*)#{1,4}\s+(.+?)\s*#*\s*$")
-_MD_BOLD = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+# 前後不能緊貼英數字: 避免把 2**10 和 3**2 這種算式當粗體 (中文字緊貼可以, Gemini 常這樣寫)
+_MD_BOLD = re.compile(r"(?<![0-9A-Za-z*])\*\*(?=\S)(.+?)(?<=\S)\*\*(?![0-9A-Za-z*])")
 _MD_BULLET = re.compile(r"^(\s*)[*\-]\s+(?=\S)")
 
 
@@ -141,7 +142,10 @@ def _markdown_to_tg(chunk: str) -> str:
         m = _MD_HEAD.match(line)
         if m and "<" not in m.group(2):
             line = f"{m.group(1)}<b>{m.group(2)}</b>"
-        line = _MD_BOLD.sub(lambda mm: f"<b>{mm.group(1)}</b>" if "<" not in mm.group(1) else mm.group(0), line)
+        # 只轉標籤外的文字: 標籤屬性裡的 ** (例如網址) 轉了會讓整封 HTML 被 Telegram 拒收
+        line = "".join(p if p.startswith("<") else
+                       _MD_BOLD.sub(lambda mm: f"<b>{mm.group(1)}</b>", p)
+                       for p in _TAG_SPLIT.split(line))
         line = _MD_BULLET.sub(lambda mm: f"{mm.group(1)}• ", line)
         out.append(line)
     return "\n".join(out)

@@ -215,6 +215,22 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(last["message_id"], 77)
         self.assertTrue(threading.active_count() >= 1)
 
+    def test_plain_fallback_has_no_html_left(self):
+        """HTML 被拒收時的純文字版不能出現 &amp; / <b> (2026-12-12)。"""
+        sent = []
+
+        def fake_api(m, p, timeout=20):
+            sent.append(dict(p))
+            if len(sent) == 1:
+                return {"ok": False, "description": "Bad Request: can't parse entities"}
+            return {"ok": True, "result": {"message_id": 9}}
+        with patch.object(L, "_api", side_effect=fake_api):
+            mid = L.send(123, "AT&T 財報 **重點** R&D\n* 營收 &lt;預期")
+        self.assertEqual(mid, 9)
+        fb = sent[1]
+        self.assertNotIn("parse_mode", fb)
+        self.assertEqual(fb["text"], "AT&T 財報 重點 R&D\n• 營收 <預期")
+
     def test_drain_dispatches_messages_and_callbacks(self):
         import time
         resp = {"ok": True, "result": [

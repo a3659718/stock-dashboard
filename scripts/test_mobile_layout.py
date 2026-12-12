@@ -79,6 +79,12 @@ class TidyTests(unittest.TestCase):
         self.assertEqual(ml.tidy("-3.2% · 2*3=6"), "-3.2% · 2*3=6")
         self.assertEqual(ml.tidy("<b>已粗體</b> **x**"), "<b>已粗體</b> <b>x</b>")
 
+    def test_bold_not_converted_inside_tags_or_math(self):
+        link = '<a href="https://x.com/**a**">連結</a> **重點**'
+        self.assertEqual(ml.tidy(link), '<a href="https://x.com/**a**">連結</a> <b>重點</b>')
+        self.assertEqual(ml.tidy("2**10 和 3**2"), "2**10 和 3**2")
+        self.assertEqual(ml.tidy("結論**偏多**看待"), "結論<b>偏多</b>看待")
+
     def test_failure_returns_original(self):
         self.assertEqual(ml.tidy(""), "")
         self.assertEqual(ml.tidy(None), None)

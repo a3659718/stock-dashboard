@@ -76,11 +76,16 @@ def _answer(callback_id: str, text: str = "", alert: bool = False) -> None:
                                  "show_alert": bool(alert)}, timeout=15)
 
 
-def _payload(chat_id, text: str, markup=None) -> dict:
-    # 不在這裡截斷: 截在 HTML 標籤中間會整封 400。各訊息的內容長度由 tg_bot 的格式化函式控制。
+def _tidy(text: str) -> str:
     # 手機排版 (2026-12-12): 機器人回覆也走跟推播一樣的整理 (長行斷行、AI 的 Markdown 轉粗體 / 項目符號、& 跳脫)
     from radar.notify import mobile_layout
-    text = mobile_layout.tidy(text)
+    return mobile_layout.tidy(text)
+
+
+def _payload(chat_id, text: str, markup=None, tidy: bool = True) -> dict:
+    # 不在這裡截斷: 截在 HTML 標籤中間會整封 400。各訊息的內容長度由 tg_bot 的格式化函式控制。
+    if tidy:
+        text = _tidy(text)
     p = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
          "disable_web_page_preview": True, "disable_notification": True}
     if markup:
@@ -89,15 +94,17 @@ def _payload(chat_id, text: str, markup=None) -> dict:
 
 
 def _plain(text: str) -> str:
+    """HTML 被 Telegram 拒收時的純文字版: 先整理 (Markdown 轉換、斷行) 再去標籤、還原 &amp;。
+    結果不能再進 tidy —— 那會把 & 又跳脫成 &amp;, 在沒有 parse_mode 的訊息裡直接顯示出來。"""
     import re
-    return _html.unescape(re.sub(r"</?[a-zA-Z][^>]*>", "", text))
+    return _html.unescape(re.sub(r"</?[a-zA-Z][^>]*>", "", _tidy(text)))
 
 
 def send(chat_id, text: str, markup=None):
     """送出訊息, 回 message_id (失敗回 None)。HTML 解析失敗時退回純文字。"""
     r = _api("sendMessage", _payload(chat_id, text, markup), timeout=20)
     if not r.get("ok") and "parse" in str(r.get("description", "")).lower():
-        p = _payload(chat_id, _plain(text)[:4096], markup)
+        p = _payload(chat_id, _plain(text)[:4096], markup, tidy=False)
         p.pop("parse_mode")
         r = _api("sendMessage", p, timeout=20)
     if not r.get("ok"):
