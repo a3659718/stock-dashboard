@@ -72,6 +72,13 @@ class TidyTests(unittest.TestCase):
         self.assertEqual(ml.tidy('<a href="https://x.com/?a=1&b=2">R&D</a>'),
                          '<a href="https://x.com/?a=1&b=2">R&amp;D</a>')
 
+    def test_ai_markdown_rendered(self):
+        ai = "## 結論\n**WAIT**：等拉回\n* 進場：2,250 附近\n- 停損：跌破 MA20\n  * 子項目"
+        self.assertEqual(ml.tidy(ai), "<b>結論</b>\n<b>WAIT</b>：等拉回\n• 進場：2,250 附近\n• 停損：跌破 MA20\n  • 子項目")
+        # 不該被當成 Markdown 的: 負數、乘號、已經是 HTML 的
+        self.assertEqual(ml.tidy("-3.2% · 2*3=6"), "-3.2% · 2*3=6")
+        self.assertEqual(ml.tidy("<b>已粗體</b> **x**"), "<b>已粗體</b> <b>x</b>")
+
     def test_failure_returns_original(self):
         self.assertEqual(ml.tidy(""), "")
         self.assertEqual(ml.tidy(None), None)

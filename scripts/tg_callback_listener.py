@@ -78,6 +78,9 @@ def _answer(callback_id: str, text: str = "", alert: bool = False) -> None:
 
 def _payload(chat_id, text: str, markup=None) -> dict:
     # 不在這裡截斷: 截在 HTML 標籤中間會整封 400。各訊息的內容長度由 tg_bot 的格式化函式控制。
+    # 手機排版 (2026-12-12): 機器人回覆也走跟推播一樣的整理 (長行斷行、AI 的 Markdown 轉粗體 / 項目符號、& 跳脫)
+    from radar.notify import mobile_layout
+    text = mobile_layout.tidy(text)
     p = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
          "disable_web_page_preview": True, "disable_notification": True}
     if markup:

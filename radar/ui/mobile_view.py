@@ -43,7 +43,10 @@ def tg_html_to_web(text: str) -> str:
 
 
 def _card(html_text: str) -> None:
-    st.markdown(f'<div class="m-card">{tg_html_to_web(html_text)}</div>', unsafe_allow_html=True)
+    # 跟 Telegram 一樣先整理 (AI 的 Markdown → 粗體 / 項目符號、& 跳脫) 再轉成網頁換行
+    from radar.notify import mobile_layout
+    st.markdown(f'<div class="m-card">{tg_html_to_web(mobile_layout.tidy(html_text))}</div>',
+                unsafe_allow_html=True)
 
 
 # 各區塊快取: Streamlit 每次點按鈕都會整頁重跑, 沒快取會一直重抓

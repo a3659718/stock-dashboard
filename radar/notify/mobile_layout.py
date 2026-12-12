@@ -127,13 +127,33 @@ def _round_long_floats(chunk: str) -> str:
     return "".join(p if p.startswith("<") else _LONG_FLOAT.sub(_r, p) for p in _TAG_SPLIT.split(chunk))
 
 
+_MD_HEAD = re.compile(r"^(\s*)#{1,4}\s+(.+?)\s*#*\s*$")
+_MD_BOLD = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_MD_BULLET = re.compile(r"^(\s*)[*\-]\s+(?=\S)")
+
+
+def _markdown_to_tg(chunk: str) -> str:
+    """Gemini 回的 Markdown → Telegram HTML (2026-12-12)。
+    很多模板只把 AI 文字跳脫後原樣貼上, 手機上會看到滿滿的 `**`、`* `、`##`。
+    **粗體** → <b>粗體</b>; 行首 `* ` / `- ` → `• `; 行首 `## 標題` → <b>標題</b>。"""
+    out = []
+    for line in chunk.split("\n"):
+        m = _MD_HEAD.match(line)
+        if m and "<" not in m.group(2):
+            line = f"{m.group(1)}<b>{m.group(2)}</b>"
+        line = _MD_BOLD.sub(lambda mm: f"<b>{mm.group(1)}</b>" if "<" not in mm.group(1) else mm.group(0), line)
+        line = _MD_BULLET.sub(lambda mm: f"{mm.group(1)}• ", line)
+        out.append(line)
+    return "\n".join(out)
+
+
 def tidy(text: str) -> str:
     """整理整則訊息; 任何例外都回原文 (排版不能害推播失敗)。"""
     if not text:
         return text
     try:
         return "".join(_escape_bare_amp(p) if p.startswith("<pre>")
-                       else _tidy_plain(_round_long_floats(_escape_bare_amp(p)))
+                       else _tidy_plain(_markdown_to_tg(_round_long_floats(_escape_bare_amp(p))))
                        for p in _PRE_RE.split(text))
     except Exception as e:
         print(f"[mobile_layout] tidy fail (送原文): {e}", flush=True)

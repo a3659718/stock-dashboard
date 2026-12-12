@@ -463,13 +463,18 @@ def fmt_chips(sid: str, name: str = "") -> str:
         piv = df.pivot_table(index="date", columns="who", values="net", aggfunc="sum").fillna(0).sort_index()
         piv = piv.tail(5)
         cols = [c for c in ("外資", "投信", "自營商") if c in piv.columns]
-        # 等寬表格 (<pre>)
-        body = ["日期  " + "".join(f"{c:>7}" for c in cols)]
+        # 手機排版 (2026-12-12): 原本是 <pre> 等寬表格, 約 33 字寬, 手機上常被折行,
+        # 而且「自營商」3 個中文字會讓欄位對不齊。改成一天一行、用顏色標方向 (台股習慣: 紅 = 買超、綠 = 賣超)。
+        short = {"外資": "外", "投信": "投", "自營商": "自"}
+
+        def _cell(c, v):
+            dot = "🔴" if v > 0 else ("🟢" if v < 0 else "⚪")
+            return f"{short[c]} {dot}{v:+,.0f}"
+        lines.append("<b>三大法人買賣超 (張, 近 5 日)</b>")
         for d, r in piv.iterrows():
-            body.append(f"{str(d)[5:10]:<6}" + "".join(f"{r[c]:>+9,.0f}" for c in cols))
+            lines.append(f"{str(d)[5:10].replace('-', '/')}  " + " · ".join(_cell(c, r[c]) for c in cols))
         tot = piv[cols].sum()
-        body.append("合計  " + "".join(f"{tot[c]:>+9,.0f}" for c in cols))
-        lines += ["<b>三大法人買賣超 (張, 近 5 日)</b>", "<pre>" + esc("\n".join(body)) + "</pre>"]
+        lines.append("<b>合計</b>  " + " · ".join(_cell(c, tot[c]) for c in cols))
     try:
         mdf = ds.fetch_margin_universe((sid,), start, end)
         if mdf is not None and not mdf.empty:
@@ -652,7 +657,8 @@ def news_sentiment(title: str, market: str) -> str:
     try:
         from radar.analysis import stock_catalyst as sc
         s = sc._score_news_sentiment(title, lang="zh" if market == "TW" else "en").get("score", 0)
-        return "🟢" if s > 0 else ("🔴" if s < 0 else "⚪")
+        up, down = ("🔴", "🟢") if market == "TW" else ("🟢", "🔴")  # 台股紅漲綠跌, 美股綠漲紅跌
+        return up if s > 0 else (down if s < 0 else "⚪")
     except Exception as e:
         print(f"[tg_bot] sentiment fail: {e}", flush=True)
         return "⚪"
@@ -669,7 +675,8 @@ def fmt_news(market: str, sid: str, name: str = "") -> str:
     head = f"📰 {title_line(market, sid, name)} 近 2 週新聞"
     if not items:
         return head + "\n\n目前沒有抓到相關新聞。"
-    lines = [head, "<i>同一事件多家報導已合併 · 🟢 偏多 🔴 偏空 ⚪ 中性 (標題關鍵字判斷)</i>", ""]
+    legend = "🔴 偏多 🟢 偏空" if market == "TW" else "🟢 偏多 🔴 偏空"
+    lines = [head, f"<i>同一事件多家報導已合併 · {legend} ⚪ 中性 (標題關鍵字判斷)</i>", ""]
     for it in items:
         t = esc(it["title"][:110])
         link = it.get("link") or ""
@@ -711,8 +718,11 @@ def fmt_ai(market: str, sid: str) -> str:
                           d.get("verdict") or {})
     if not text:
         return f"🤖 {title_line(market, sid, name)}\nAI 暫時沒有回應, 請稍後再試。"
-    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)[:3500]  # Telegram 單則上限 4096 字
-    return f"🤖 {title_line(market, sid, name)} AI 進出場建議\n\n{esc(text)}\n\n<i>AI 產生, 僅供參考</i>"
+    body = esc(text[:3500])  # Telegram 單則上限 4096 字; **粗體** 由送出前的 mobile_layout 轉成真的粗體
+    # 欄位名稱加粗、每項之間空一行, 手機上一眼找到「目標價」「停損」(2026-12-12)
+    body = re.sub(r"^\s*(結論|進場時機|目標價|停損|出場時機|關鍵風險或催化劑|風險)\s*[:：]",
+                  lambda m: f"\n<b>{m.group(1)}</b>：", body, flags=re.M).strip()
+    return f"🤖 {title_line(market, sid, name)} AI 進出場建議\n\n{body}\n\n<i>AI 產生, 僅供參考</i>"
 
 
 def fmt_watchlist() -> Tuple[str, Optional[Dict]]:
