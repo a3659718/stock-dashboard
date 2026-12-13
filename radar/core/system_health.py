@@ -284,10 +284,78 @@ def record_push(push_type: str, ok: bool, error_msg: Optional[str] = None) -> No
 
 
 GEMINI_USAGE_KEEP_DAYS = 14
+_GU_FIELDS = ("calls", "ok", "fail", "fallback", "retry", "waited_sec")
+
+# 格式 (2026-12-14): gemini_usage[台北日期] = {"t": {欄位: 合計}, "r": {run_id: [6 個數字]}}
+#   - 以前是直接累加的合計, 兩個 run 幾乎同時結束時會 last-writer-wins 少算一次。
+#     現在每個 run 寫自己的 r[run_id], 存檔時 watchlist_store 用 merge_gemini_usage 聯集 → 不會互蓋。
+#   - 前天以前的日期不會再有人寫入, 存檔時把 r 收進 t (只剩一組合計), 保持 state 體積小。
+#   - 舊格式 (日期底下直接是 {"calls": ..}) 讀寫時當成 t。
+
+
+def _gu_day(v) -> Dict:
+    """一天的紀錄正規化成 {"t": {...}, "r": {...}}。"""
+    if not isinstance(v, dict):
+        return {"t": {}, "r": {}}
+    if "t" in v or "r" in v:
+        t = v.get("t") if isinstance(v.get("t"), dict) else {}
+        r = v.get("r") if isinstance(v.get("r"), dict) else {}
+        return {"t": dict(t), "r": dict(r)}
+    return {"t": dict(v), "r": {}}  # 舊格式
+
+
+def _gu_total(day_rec: Dict) -> Dict:
+    d = _gu_day(day_rec)
+    out = {k: int(d["t"].get(k, 0) or 0) for k in _GU_FIELDS}
+    out["runs"] = int(d["t"].get("runs", 0) or 0)
+    for vals in d["r"].values():
+        if isinstance(vals, list):
+            for k, x in zip(_GU_FIELDS, vals):
+                out[k] += int(x or 0)
+            out["runs"] += 1
+    return out
+
+
+def _gu_compact(usage: Dict, today: str) -> Dict:
+    """前天以前的日期把各 run 紀錄收成合計; 只留最近 GEMINI_USAGE_KEEP_DAYS 天。"""
+    cutoff = (dt.date.fromisoformat(today) - dt.timedelta(days=1)).isoformat()
+    out = {}
+    for day in sorted(usage)[-GEMINI_USAGE_KEEP_DAYS:]:
+        d = _gu_day(usage[day])
+        out[day] = {"t": _gu_total(d), "r": {}} if day < cutoff else d
+    return out
+
+
+def merge_gemini_usage(persisted, ours) -> Dict:
+    """存檔時合併 (watchlist_store._flush_state 呼叫): 同一天的各 run 紀錄取聯集。
+    已經收成合計 (r 是空的) 的那一份優先 —— 那天不會再有新 run, 再加上另一邊的 r 會重複算。"""
+    a = persisted if isinstance(persisted, dict) else {}
+    b = ours if isinstance(ours, dict) else {}
+    out = {}
+    for day in set(a) | set(b):
+        if day not in a or day not in b:
+            out[day] = a.get(day, b.get(day))
+            continue
+        da, db = _gu_day(a[day]), _gu_day(b[day])
+        for d in (da, db):
+            if d["t"] and not d["r"]:
+                out[day] = d
+                break
+        else:
+            out[day] = {"t": da["t"] or db["t"], "r": {**da["r"], **db["r"]}}
+    today = (_now_utc() + dt.timedelta(hours=8)).strftime("%Y-%m-%d")
+    return _gu_compact(out, today)
+
+
+def _run_id() -> str:
+    import os
+    import uuid
+    rid = os.environ.get("GITHUB_RUN_ID", "local")
+    return f"{rid}.{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}.{uuid.uuid4().hex[:4]}"
 
 
 def record_gemini_usage(stats: Dict) -> None:
-    """每次執行結束時把這次的 Gemini 用量累加到 monitor_state["gemini_usage"][台北日期] (2026-12-12)。
+    """每次執行結束時把這次的 Gemini 用量記到 monitor_state["gemini_usage"][台北日期] (2026-12-12)。
     健康日報用它顯示「昨日呼叫幾次 / 失敗幾次」, 才知道離免費額度上限多遠。"""
     try:
         if not stats or not stats.get("calls"):
@@ -297,25 +365,22 @@ def record_gemini_usage(stats: Dict) -> None:
         usage = state.get("gemini_usage")
         if not isinstance(usage, dict):
             usage = {}
-        cur = usage.get(day) if isinstance(usage.get(day), dict) else {}
-        for k in ("calls", "ok", "fail", "fallback", "retry", "waited_sec"):
-            cur[k] = int(cur.get(k, 0) or 0) + int(stats.get(k, 0) or 0)
-        cur["runs"] = int(cur.get("runs", 0) or 0) + 1
+        cur = _gu_day(usage.get(day))
+        cur["r"][_run_id()] = [int(stats.get(k, 0) or 0) for k in _GU_FIELDS]
         usage[day] = cur
-        for old in sorted(usage)[:-GEMINI_USAGE_KEEP_DAYS]:
-            usage.pop(old, None)
-        state["gemini_usage"] = usage
+        state["gemini_usage"] = _gu_compact(usage, day)
         watchlist_store.save_monitor_state(state, immediate=True)
     except Exception as e:
         print(f"[system_health] record_gemini_usage failed: {e}", flush=True)
 
 
 def gemini_usage(day: str) -> Dict:
-    """某個台北日期 (YYYY-MM-DD) 的 Gemini 用量; 沒有紀錄回 {}。"""
+    """某個台北日期 (YYYY-MM-DD) 的 Gemini 用量合計; 沒有紀錄回 {}。"""
     try:
         usage = watchlist_store.load_monitor_state().get("gemini_usage") or {}
-        v = usage.get(day)
-        return v if isinstance(v, dict) else {}
+        if day not in usage:
+            return {}
+        return _gu_total(usage[day])
     except Exception as e:
         print(f"[system_health] gemini_usage read failed: {e}", flush=True)
         return {}

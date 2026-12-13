@@ -2,7 +2,7 @@
   "counts": {
     "claim_rollback": 7,
     "cron_coverage": 0,
-    "orphan_keys": 74
+    "orphan_keys": 76
   },
   "items": {
     "claim_rollback": [
@@ -16,8 +16,8 @@
     ],
     "cron_coverage": [],
     "orphan_keys": [
-      "2300  @ scripts/test_gemini_usage.py:88",
-      "2304  @ scripts/test_gemini_usage.py:87",
+      "2300  @ scripts/test_gemini_usage.py:141",
+      "2304  @ scripts/test_gemini_usage.py:140",
       "ALL  @ radar/core/pick_review.py:255",
       "Adj Close  @ radar/analysis/policy_regime.py:153",
       "CRONJOB_API_KEY  @ scripts/setup_cronjob_org.py:123",
@@ -26,6 +26,8 @@
       "GITHUB_ACTIONS  @ radar/analysis/gemini_client.py:215",
       "GITHUB_REF_NAME  @ scripts/punctual_scheduler.py:165",
       "GITHUB_REPOSITORY  @ scripts/punctual_scheduler.py:164",
+      "GITHUB_RUN_ATTEMPT  @ radar/core/system_health.py:354",
+      "GITHUB_RUN_ID  @ radar/core/system_health.py:353",
       "GITHUB_TOKEN  @ scripts/punctual_scheduler.py:163",
       "RS  @ radar/screeners/us_actionable.py:222",
       "SCHEDULER_AFTER  @ scripts/punctual_scheduler.py:170",

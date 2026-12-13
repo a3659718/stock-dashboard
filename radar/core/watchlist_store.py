@@ -298,6 +298,14 @@ def _flush_state(state: Dict) -> bool:
                     merged["slot_dedup"] = _u
             except Exception:
                 pass
+            # gemini_usage: 每個 run 寫自己的紀錄, 兩個 run 同時存檔時取聯集 (否則會少算一次)
+            if "gemini_usage" in state and "gemini_usage" in persisted:
+                try:
+                    from radar.core import system_health as _sh
+                    merged["gemini_usage"] = _sh.merge_gemini_usage(persisted.get("gemini_usage"),
+                                                                   state.get("gemini_usage"))
+                except Exception as _ge:
+                    print(f"[watchlist_store] gemini_usage merge skipped: {_ge}", flush=True)
             # push_history / cron_runs 是只會 append 的紀錄 → 併發的兩個 run 各自加的都要留下
             # (原本 last-writer-wins: 晚到的 monitor flush 會蓋掉同時段準時推播寫的紀錄)。
             for _lk in ("push_history", "cron_runs"):

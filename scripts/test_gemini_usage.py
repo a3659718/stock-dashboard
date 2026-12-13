@@ -1,5 +1,6 @@
 """Gemini 用量控制 (2026-12-12): 每分鐘上限、每日用量紀錄、持倉 / IPO 批次、催化劑快取。"""
 import sys
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -53,10 +54,62 @@ class UsageRecordTests(unittest.TestCase):
             sh.record_gemini_usage({"calls": 30, "ok": 29, "fail": 1, "fallback": 2, "retry": 0, "waited_sec": 12})
             sh.record_gemini_usage({"calls": 20, "ok": 20, "fail": 0, "fallback": 0, "retry": 1, "waited_sec": 0})
             day = next(iter(state["gemini_usage"]))
-            u = state["gemini_usage"][day]
+            u = sh.gemini_usage(day)
             self.assertEqual((u["calls"], u["fail"], u["fallback"], u["runs"]), (50, 1, 2, 2))
             line = sh.fmt_gemini_usage_line(day)
         self.assertEqual(line, "🤖 Gemini 昨日 50 次 · 失敗 1 · 用備援 2 · 排隊 12 秒")
+
+    def test_concurrent_runs_both_counted(self):
+        """兩個 run 讀到同一份舊 state 後各自存檔: 合併後兩次都要算到 (2026-12-14)。"""
+        from radar.core import system_health as sh
+        import datetime as dt
+        now = dt.datetime(2026, 12, 14, 3, 0)            # 台北 12/14 11:00
+        base = {"gemini_usage": {"2026-12-14": {"calls": 5, "ok": 5, "runs": 1}}}   # 舊格式
+        saved = []
+        with patch.object(sh, "_now_utc", return_value=now), \
+             patch.object(sh.watchlist_store, "load_monitor_state", side_effect=lambda: json.loads(json.dumps(base))), \
+             patch.object(sh.watchlist_store, "save_monitor_state",
+                          side_effect=lambda s, immediate=False: saved.append(s["gemini_usage"])):
+            sh.record_gemini_usage({"calls": 30, "ok": 30})
+            sh.record_gemini_usage({"calls": 20, "ok": 19, "fail": 1})
+            merged = sh.merge_gemini_usage(saved[0], saved[1])    # 後存的那個跟已存的合併
+            with patch.object(sh.watchlist_store, "load_monitor_state",
+                              return_value={"gemini_usage": merged}):
+                u = sh.gemini_usage("2026-12-14")
+        self.assertEqual((u["calls"], u["fail"], u["runs"]), (55, 1, 3))
+
+    def test_flush_state_unions_usage(self):
+        """實際存檔路徑 (_flush_state) 也要聯集, 不是後寫的蓋掉先寫的。"""
+        from radar.core import watchlist_store as ws, system_health as sh
+        import datetime as dt
+        persisted = {"gemini_usage": {"2026-12-14": {"t": {}, "r": {"A": [30, 30, 0, 0, 0, 0]}}}, "other": 1}
+        ours = {"gemini_usage": {"2026-12-14": {"t": {}, "r": {"B": [20, 20, 0, 0, 0, 0]}}}}
+        written = []
+        with patch.object(sh, "_now_utc", return_value=dt.datetime(2026, 12, 14, 3, 0)), \
+             patch.object(ws, "_read_persisted_raw", return_value=persisted), \
+             patch.object(ws, "_atomic_write_text", side_effect=lambda path, blob: written.append(blob)), \
+             patch.object(ws, "_get_sheet", return_value=None):
+            ws._flush_state(ours)
+        out = json.loads(written[-1])
+        self.assertEqual(set(out["gemini_usage"]["2026-12-14"]["r"]), {"A", "B"})
+        self.assertEqual(out["other"], 1)
+
+    def test_old_days_folded_and_not_double_counted(self):
+        from radar.core import system_health as sh
+        import datetime as dt
+        now = dt.datetime(2026, 12, 14, 3, 0)
+        raw = {"2026-12-10": {"t": {}, "r": {"a": [10, 10, 0, 0, 0, 0], "b": [5, 4, 1, 0, 0, 0]}},
+               "2026-12-13": {"t": {}, "r": {"c": [7, 7, 0, 0, 0, 0]}}}
+        with patch.object(sh, "_now_utc", return_value=now):
+            folded = sh.merge_gemini_usage({}, raw)
+            self.assertEqual(folded["2026-12-10"]["r"], {})                # 前天以前收成合計
+            self.assertEqual(folded["2026-12-10"]["t"]["calls"], 15)
+            self.assertEqual(folded["2026-12-13"]["r"], raw["2026-12-13"]["r"])   # 昨天保留明細
+            again = sh.merge_gemini_usage(folded, raw)                     # 舊快照的明細不能再加一次
+        self.assertEqual(sh._gu_total(again["2026-12-10"])["calls"], 15)
+        days = {f"2026-11-{d:02d}": {"calls": 1} for d in range(1, 29)}
+        with patch.object(sh, "_now_utc", return_value=now):
+            self.assertEqual(len(sh.merge_gemini_usage(days, {})), sh.GEMINI_USAGE_KEEP_DAYS)
 
     def test_no_calls_not_recorded(self):
         from radar.core import system_health as sh

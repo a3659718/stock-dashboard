@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import html as _html
 import re
+import math
 import unicodedata
 
 PHONE_COLS = 36           # 手機一行約 36 半形寬
@@ -118,13 +119,22 @@ def _escape_bare_amp(chunk: str) -> str:
 
 def _round_long_floats(chunk: str) -> str:
     """'226.49999999' / '1.2345678%' 這種沒四捨五入就印出來的數字 → 2 位小數 (只動標籤外的文字)。
-    好幾個模板直接把 float 塞進 f-string, 統一在這裡兜底。"""
+    好幾個模板直接把 float 塞進 f-string, 統一在這裡兜底。
+    2026-12-14: 小於 0.1 的數字保留 2 位有效數字 (0.0000123456 → 0.000012, 以前會變 0.00);
+    <code> 內容不動 (跟 <pre> 一樣, 是刻意原樣顯示的)。"""
     def _r(m):
         try:
-            return f"{float(m.group(1)):.2f}"
+            x = float(m.group(1))
         except ValueError:
             return m.group(1)
-    return "".join(p if p.startswith("<") else _LONG_FLOAT.sub(_r, p) for p in _TAG_SPLIT.split(chunk))
+        if x == 0 or abs(x) >= 0.1:
+            return f"{x:.2f}"
+        decimals = -math.floor(math.log10(abs(x))) + 1
+        return f"{x:.{decimals}f}"
+
+    def _text_only(part: str) -> str:
+        return "".join(p if p.startswith("<") else _LONG_FLOAT.sub(_r, p) for p in _TAG_SPLIT.split(part))
+    return "".join(p if p.startswith("<code>") else _text_only(p) for p in _CODE_RE.split(chunk))
 
 
 _MD_HEAD = re.compile(r"^(\s*)#{1,4}\s+(.+?)\s*#*\s*$")

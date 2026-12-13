@@ -85,6 +85,12 @@ class TidyTests(unittest.TestCase):
         self.assertEqual(ml.tidy("2**10 和 3**2"), "2**10 和 3**2")
         self.assertEqual(ml.tidy("結論**偏多**看待"), "結論<b>偏多</b>看待")
 
+    def test_small_numbers_and_code_not_destroyed(self):
+        self.assertEqual(ml.tidy("價格 0.0000123456"), "價格 0.000012")
+        self.assertEqual(ml.tidy("<code>0.1234567</code> 與 226.49999999"), "<code>0.1234567</code> 與 226.50")
+        self.assertEqual(ml.tidy("漲 1.2345678%"), "漲 1.23%")
+        self.assertEqual(ml.tidy("比率 0.1234567"), "比率 0.12")
+
     def test_failure_returns_original(self):
         self.assertEqual(ml.tidy(""), "")
         self.assertEqual(ml.tidy(None), None)

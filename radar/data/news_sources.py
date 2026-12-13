@@ -516,26 +516,8 @@ def time_ago(iso_str: str) -> str:
         return iso_str[:16]
 
 
-def _humanize_iso_time(iso_str: str) -> str:
-    """把 ISO 時間轉成「3 小時前 / 2 天前」的人類可讀字串."""
-    if not iso_str:
-        return ""
-    try:
-        # Bug fix (2026-09-18): fromisoformat 去掉 Z 之後是 tz-naive, 減 aware 會丟
-        # TypeError → 100% 落進 except 回 iso_str[:16], 「N 小時前」從來沒顯示過。
-        # 統一用 naive UTC (與同檔 :91/:197 的 36 小時過濾一致)。
-        d = dt.datetime.fromisoformat(iso_str.replace("Z", ""))
-        delta = dt.datetime.utcnow() - d
-        sec = int(delta.total_seconds())
-        if sec < 60:
-            return f"{sec} 秒前"
-        if sec < 3600:
-            return f"{sec // 60} 分鐘前"
-        if sec < 86400:
-            return f"{sec // 3600} 小時前"
-        return f"{sec // 86400} 天前"
-    except Exception:
-        return iso_str[:16]
+# 舊名稱保留給既有呼叫端 (內容跟 time_ago 一模一樣, 2026-12-14 合併)
+_humanize_iso_time = time_ago
 
 
 def enrich_news_with_sentiment(news_list, lang_default: str = "en"):
