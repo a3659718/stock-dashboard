@@ -16,6 +16,7 @@ API:
 """
 from __future__ import annotations
 
+from radar.core import market_code as _mcode  # 代號 → TW / US (6 碼 / 帶字母的 ETF)
 from typing import Dict, List, Optional
 
 
@@ -185,7 +186,7 @@ def scan_holdings_for_divergence() -> List[Dict]:
         sid = str(h.get("stock_id", "")).strip().upper()
         if not sid:
             continue
-        mk = h.get("market", "TW" if sid.isdigit() else "US")
+        mk = h.get("market") or _mcode.detect_market(sid)
         d = detect_divergence(sid, mk)
         if d.get("type") in ("bearish", "bullish"):
             d["stock_name"] = h.get("name") or h.get("stock_name", "")  # holdings_store 的 key 是 name

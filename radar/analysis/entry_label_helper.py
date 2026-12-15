@@ -14,6 +14,7 @@ API:
 """
 from __future__ import annotations
 
+from radar.core import market_code as _mcode  # 代號 → TW / US (6 碼 / 帶字母的 ETF)
 from typing import Dict, List, Optional
 from radar.data import data_sources as ds
 
@@ -175,7 +176,7 @@ def quick_evaluate(symbol: str, market: str = "auto") -> Dict:
     if market == "auto":
         # 簡化判斷
         s = (symbol or "").strip().upper()
-        market = "TW" if s.isdigit() and 4 <= len(s) <= 5 else "US"
+        market = _mcode.detect_market(s)
     if market not in ("TW", "US"):
         return {"entry_label": "—", "entry_emoji": "", "entry_score": None,
                 "entry_action": "—"}

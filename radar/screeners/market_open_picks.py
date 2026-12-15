@@ -242,6 +242,19 @@ def _fetch_twii_intraday() -> Dict:
 # ---------------------------------------------------------------------------
 # 台股開盤分析
 # ---------------------------------------------------------------------------
+def _tw_session_started_today() -> bool:
+    """台北時間已過 09:00 且今天台股有開盤。判斷失敗時回 True (維持原本照記的行為)。"""
+    try:
+        from radar.core import clock, holiday_check
+        now = clock.tpe_now()
+        if holiday_check.is_market_closed_today("TW", today=now.date()):
+            return False
+        return now.hour >= 9
+    except Exception as e:
+        print(f"[market_open_picks] 開盤判斷失敗, 照常記帳: {e}", flush=True)
+        return True
+
+
 def get_tw_open_picks(top_themes_n: int = 3, picks_per_theme: int = 3) -> Dict:
     """回傳前 N 族群與每族群挑出的個股。"""
     hot = sector_pulse.compute_hot_themes()
@@ -323,9 +336,15 @@ def get_tw_open_picks(top_themes_n: int = 3, picks_per_theme: int = 3) -> Dict:
     events = earnings_calendar.annotate_picks_with_events(all_picks_rows, market="TW")
 
     # === 訊號追蹤: 把催化劑利多 + 強勢族群龍頭記下來, 3 天後驗證 ===
+    # 只在台股今天已開盤後記 (2026-12-15): 網頁的「立即跑台股開盤分析」在 09:00 前或休市日按下時,
+    # 現價是上一個交易日的收盤, 卻記成今天 → 驗收算到兩天的漲跌; 同日只記一筆的去重
+    # 還會擋掉 09:32 那筆正確的紀錄。(跟 actionable_picks 的 #44 同一類問題)
+    _record_ok = _tw_session_started_today()
+    if not _record_ok:
+        print("[market_open_picks] 台股今天還沒開盤 / 休市 → 這次不記訊號 (避免用昨收當今天)", flush=True)
     try:
         from radar.core import signal_tracker
-        for r in all_picks_rows:
+        for r in (all_picks_rows if _record_ok else []):
             sid = str(r.get("stock_id", ""))
             if not sid:
                 continue

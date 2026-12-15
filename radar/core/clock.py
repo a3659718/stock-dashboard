@@ -120,6 +120,24 @@ def market_today(market: str, now: dt.datetime | None = None) -> dt.date:
     return et_today(now) if str(market or "").upper() == "US" else tpe_today(now)
 
 
+def last_bar_is_today(df, market: str, now: dt.datetime | None = None) -> bool:
+    """日線 df 的最後一根是不是「這個市場的今天」(2026-12-15)。
+    休市日、或台股剛開盤 Yahoo 還沒出今天那根時, iloc[-1] 其實是上一個交易日 →
+    拿來當「今日漲幅 / 今日量」會把昨天的突破當成今天再推一次。
+    index 有時區 → 轉成該市場時區再取日期; 沒時區 → yfinance 日線本來就是交易所當地日期。"""
+    try:
+        ts = df.index[-1]
+    except (AttributeError, IndexError, TypeError):
+        return False
+    tz = ET_TZ if str(market or "").upper() == "US" else TPE_TZ
+    if getattr(ts, "tzinfo", None) is not None:
+        if tz is None:  # 沒有 tzdata 時的美東備援 (依日期算 EDT / EST)
+            tz = _et_offset_fallback(ts.astimezone(_UTC))
+        ts = ts.astimezone(tz)
+    d = ts.date() if hasattr(ts, "date") else None
+    return d == market_today(market, now)
+
+
 def tpe_today_str(now: dt.datetime | None = None) -> str:
     """台北今天 'YYYY-MM-DD' (每日狀態 key 最常用的格式)。"""
     return tpe_today(now).strftime("%Y-%m-%d")
@@ -137,6 +155,7 @@ def tpe_date_from_ts(ts: float) -> dt.date:
 
 __all__ = [
     "TPE_TZ", "ET_TZ",
+    "last_bar_is_today",
     "utc_now", "tpe_now", "tpe_today", "et_now", "et_today",
     "tpe_now_naive", "et_now_naive", "market_today",
     "tpe_today_str", "et_today_str", "tpe_date_from_ts",

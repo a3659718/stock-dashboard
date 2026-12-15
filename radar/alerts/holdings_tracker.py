@@ -23,6 +23,7 @@ State key: monitor_state["holdings_tracker"]
 
 from __future__ import annotations
 
+from radar.core import market_code as _mcode  # 代號 → TW / US (6 碼 / 帶字母的 ETF)
 import datetime as dt
 from typing import Dict, List, Optional
 
@@ -295,7 +296,7 @@ def check_stop_loss_breaches() -> List[Dict]:
         # cur is None -> continue -> 美股跌破停損永遠不會發警報, 而且完全沒有 log,
         # 外觀跟「今天沒人跌破停損」一模一樣。同一份 holdings 在 holdings_intraday_alert /
         # portfolio_risk / chip_anomaly_alert 都有 market == "US" 分支, 只有這支漏掉。
-        _mk = str(h.get("market") or ("TW" if sid.isdigit() else "US")).upper()
+        _mk = str(h.get("market") or _mcode.detect_market(sid)).upper()
         _suffixes = [".TW", ".TWO"] if _mk == "TW" else [""]
         cur = None
         for suffix in _suffixes:

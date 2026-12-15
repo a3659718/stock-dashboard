@@ -17,6 +17,7 @@ API:
 """
 from __future__ import annotations
 
+from radar.core import market_code as _mcode  # 代號 → TW / US (6 碼 / 帶字母的 ETF)
 from typing import Dict, List
 
 
@@ -145,7 +146,7 @@ def analyze_portfolio_risk() -> Dict:
         sid = str(h.get("stock_id", "")).strip().upper()
         if not sid:
             continue
-        mk = h.get("market", "TW" if sid.isdigit() else "US")
+        mk = h.get("market") or _mcode.detect_market(sid)
         # 抓最新價
         cur_price = None
         try:

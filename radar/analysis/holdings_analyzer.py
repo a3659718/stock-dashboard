@@ -22,6 +22,7 @@ holdings_analyzer.py
 
 from __future__ import annotations
 
+from radar.core import market_code as _mcode  # 代號 → TW / US (6 碼 / 帶字母的 ETF)
 import datetime as dt
 import json
 import re
@@ -349,7 +350,7 @@ def _analyze_one(item: Dict, with_ai: bool = True) -> Optional[Dict]:
     # → 被 analyze_all_holdings 靜默濾掉, 持倉日報少一檔且無任何 log。連帶 update_stop_loss_state()
     # 永遠拿不到美股 → holdings_tracker.check_stop_loss_breaches() 裡 2026-09-07 加的美股分支
     # 變成永遠走不到的死碼 (美股跌破停損不會發警報)。
-    _mk = str(item.get("market") or ("TW" if str(sid).isdigit() else "US")).upper()
+    _mk = str(item.get("market") or _mcode.detect_market(sid)).upper()
     for suffix in ([".TW", ".TWO"] if _mk == "TW" else [""]):
         df = ds.fetch_yf_history(f"{sid}{suffix}", period="3mo", interval="1d")
         if df is not None and not df.empty:

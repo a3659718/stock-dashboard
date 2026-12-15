@@ -309,7 +309,10 @@ def _section_today_focus() -> str:
     try:
         from radar.core import holiday_check
         tw_closed = holiday_check.is_market_closed_today("TW")
-        us_closed = holiday_check.is_market_closed_today("US")
+        # 「今日」美股 = 台北今晚開盤的那一場, 美東日期跟台北日期相同 (2026-12-15 修):
+        # 不傳 today 會用美東「現在」的日期, 台北 08:00 時紐約還是前一天 →
+        # 每週一都寫「美股今日休市」, 感恩節 / 聖誕節當晚反而沒提醒。
+        us_closed = holiday_check.is_market_closed_today("US", today=today)
         if tw_closed:
             lines.append("  ⚠ 台股今日休市")
         else:

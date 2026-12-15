@@ -233,31 +233,37 @@ def _run_with_timeout(fn, name: str, timeout_sec: int = 30, default=None):
     後果: monitor 裡任一個 check 被 yfinance 限流卡住, 排在後面的持倉停損警報 (Tier 0)
     等等就會因為 workflow 的 timeout-minutes 到期而整批沒跑, 而 log 顯示「已 timeout 跳過」。
     改成手動建立 executor + shutdown(wait=False), 讓逾時的工作留在背景, 主流程立刻往下走。
-    (daemon thread 會隨 process 結束被回收, 不會拖住 job。)
+    (daemon thread 會隨 process 結束被回收, 不會拖住 job 或 atexit。)
     """
-    import concurrent.futures as _cf
-    ex = None
-    try:
-        ex = _cf.ThreadPoolExecutor(max_workers=1)
-        fut = ex.submit(fn)
+    # 2026-12-15 修: ThreadPoolExecutor 的 worker 在 Python 3.9+ 不是 daemon —— 直譯器結束時
+    # 會先 join 它們, 之後才跑 atexit。卡住的 check 因此把 atexit 裡的 close_batched_state
+    # (monitor 整批 claim / 每日上限只在這時寫入) 和 _claim_if_actually_pushed 一起拖住,
+    # 被 20 分鐘上限砍掉時整批都沒存 → 下一輪全部重推。改用真正的 daemon thread。
+    import threading as _th
+    box: dict = {}
+    done = _th.Event()
+
+    def _runner():
         try:
-            return fut.result(timeout=timeout_sec)
-        except _cf.TimeoutError:
-            print(f"[monitor timeout] {name} > {timeout_sec}s, skip (背景執行緒放生, 主流程繼續)",
-                  flush=True)
-            return default
-        except Exception as e:
-            print(f"[monitor error] {name}: {type(e).__name__}: {str(e)[:100]}", flush=True)
-            return default
+            box["value"] = fn()
+        except Exception as e:  # 交給主執行緒印
+            box["error"] = e
+        finally:
+            done.set()
+    try:
+        _th.Thread(target=_runner, name=f"check-{name}", daemon=True).start()
     except Exception as e:
         print(f"[monitor wrapper fail] {name}: {e}", flush=True)
         return default
-    finally:
-        if ex is not None:
-            try:
-                ex.shutdown(wait=False)   # 關鍵: 不等 — 這正是原本卡住的地方
-            except Exception:
-                pass
+    if not done.wait(timeout_sec):
+        print(f"[monitor timeout] {name} > {timeout_sec}s, skip (背景執行緒放生, 主流程繼續)",
+              flush=True)
+        return default
+    if "error" in box:
+        e = box["error"]
+        print(f"[monitor error] {name}: {type(e).__name__}: {str(e)[:100]}", flush=True)
+        return default
+    return box.get("value", default)
 
 
 def _summarize_tw_for_ai(data: dict) -> str:

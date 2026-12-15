@@ -28,20 +28,10 @@ from radar.data import data_sources as ds
 # 市場偵測
 # ---------------------------------------------------------------------------
 def detect_market(symbol: str) -> str:
-    """4-5 位數字 → TW (含 ETF 00xx); 4 數字+1 字母 → TW 興櫃; 其他 → US.
-
-    M1 fix: 興櫃股 (e.g., "1234A") 被 isdigit() 擋掉, 加 regex 支援.
-    """
-    import re as _re
-    s = (symbol or "").strip().upper()
-    if not s:
-        return "UNKNOWN"
-    if s.isdigit() and 4 <= len(s) <= 5:
-        return "TW"
-    # 興櫃: 4 數字 + 1 大寫字母 (e.g., 1234A)
-    if _re.match(r"^\d{4}[A-Z]$", s):
-        return "TW"
-    return "US"
+    """4-6 位數字 (可帶 1 個字母) → TW (含 ETF 006208 / 00981A、興櫃 1234A); 其他 → US.
+    判斷集中在 radar.core.market_code (2026-12-15)。"""
+    from radar.core import market_code
+    return market_code.detect_market(symbol)
 
 
 # M3 fix: 快取避免一次評估內被呼叫 14+ 次都重打 yfinance.

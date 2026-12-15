@@ -84,7 +84,11 @@ class StateStoreRound4Tests(StateStoreTests):
         with patch.object(ws, "_flush_state", return_value=False) as fl:
             ws.save_monitor_state(s)
         self.assertIn("slot_dedup", fl.call_args.args[0])
-        ws.save_monitor_state(s)                     # 下一次 save 仍要帶著這個 key
+        # slot_dedup 存檔時會清掉超過 1 天的 claim (2026-12-15) → 把「現在」固定在 claim 附近
+        import datetime as _dtm
+        from radar.core import push_dedup as _pdm
+        with patch.object(_pdm, "_now", return_value=_dtm.datetime(2026, 11, 7, 8, 0)):
+            ws.save_monitor_state(s)                 # 下一次 save 仍要帶著這個 key
         self.assertEqual(self._disk()["slot_dedup"], {"tw_close": "2026-11-07T07:01:00Z"})
 
     def test_push_history_union_merge(self):

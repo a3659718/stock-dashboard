@@ -167,7 +167,8 @@ def parse_callback(data: str):
     else:
         sid = parts[1].strip()
         # 向後相容: 台股代號是純數字 (含 0050 這種), 否則當美股
-        market = "TW" if sid.isdigit() else "US"
+        from radar.core import market_code as _mcode  # 6 碼 / 帶字母的台股 ETF 也要認成 TW
+        market = _mcode.detect_market(sid)
     if not sid:
         return None
     if market not in ("TW", "US"):

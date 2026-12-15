@@ -159,12 +159,15 @@ class MigrationTests(SignalSheetBase):
     def test_migrates_once_and_stops_writing_blob(self):
         legacy = [_rec("2330", day="2026-10-01", hit=True), _rec("2454", day="2026-10-02"),
                   _rec("0050", day="2026-10-03")]
-        self._write_blob({"signals": legacy, "slot_dedup": {"a": "2026-11-01T00:00:00"}})
+        # claim 用「現在」: 超過 1 天的 claim 存檔時會被清掉 (2026-12-15), 這裡要驗的是遷移不碰其他 key
+        import datetime as _dtm
+        claim = _dtm.datetime.utcnow().replace(microsecond=0).isoformat()
+        self._write_blob({"signals": legacy, "slot_dedup": {"a": claim}})
         recs = ws.load_signal_records()
         self.assertEqual(len(recs), 3)
         self.assertEqual(len(self.sheet.data_rows()), 3)
         self.assertEqual(self._blob()["signals"], [])                  # blob 已清空
-        self.assertEqual(self._blob()["slot_dedup"], {"a": "2026-11-01T00:00:00"})  # 其他 key 不動
+        self.assertEqual(self._blob()["slot_dedup"], {"a": claim})     # 其他 key 不動
         got = {r["stock_id"]: r for r in recs}
         self.assertEqual(got["0050"]["stock_id"], "0050")              # 前導零保留
         self.assertIs(got["2330"]["hit"], True)

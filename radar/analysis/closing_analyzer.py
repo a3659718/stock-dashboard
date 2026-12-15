@@ -42,6 +42,20 @@ from radar.analysis import sector_pulse
 # ---------------------------------------------------------------------------
 # 1. 外資出貨偵測
 # ---------------------------------------------------------------------------
+
+def _num_or(v, default: float) -> float:
+    """AI 回的數字 → float; "1.5%" 也可; 解析不了回 default。"""
+    m = re.search(r"-?\d+(?:\.\d+)?", str(v if v is not None else ""))
+    return float(m.group()) if m else default
+
+
+def _prob_pct(v) -> int:
+    """AI 回的機率 → 0-100 整數。0.62 這種小數視為比例 (×100), 以前 int(0.62) 會記成 0%。"""
+    x = _num_or(v, 50.0)
+    if 0 < x <= 1:
+        x *= 100
+    return int(round(min(max(x, 0), 100)))
+
 def _score_dumping(chip: Dict) -> Tuple[float, Dict]:
     """從 chip_data 算出貨分數. 0 表示沒嫌疑."""
     inst = chip.get("institutional", {})
@@ -456,26 +470,41 @@ def _gemini_finalize_breakout(cands: List[Dict], top_n: int) -> List[Dict]:
         text = (resp.text or "").strip()
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.MULTILINE)
         data = json.loads(text)
+        # 跟外資出貨那段一樣整理 Gemini 的回應 (2026-12-15): 拆 {"results": [...]} 包裝、
+        # "3017.TW" / "3017奇鋐" 這種代號取出數字、丟掉不在候選名單的代號。以前直接拿來用 →
+        # 推播名稱 / 價格空白, 也因為沒有價格而沒記進準確率。
+        if isinstance(data, dict):
+            _lists = [v for v in data.values() if isinstance(v, list)]
+            data = _lists[0] if len(_lists) == 1 else data
         if not isinstance(data, list):
             return _fallback_breakout(cands, top_n)
 
         meta_map = {c["stock_id"]: c for c in cands}
         out = []
-        for d in data[:top_n]:
-            sid = str(d.get("stock_id", ""))
-            base = meta_map.get(sid, {})
+        for d in data:
+            if len(out) >= top_n:
+                break
+            if not isinstance(d, dict):
+                continue
+            _m_sid = re.match(r"\d{4,6}[A-Z]?", str(d.get("stock_id", "")).strip())
+            sid = _m_sid.group(0) if _m_sid else ""
+            if sid not in meta_map or any(o["stock_id"] == sid for o in out):
+                continue
+            base = meta_map[sid]
             metrics = base.get("metrics", {})
             out.append({
                 "stock_id": sid,
                 "name": base.get("name", ""),
                 "current": metrics.get("current"),
                 "today_pct": metrics.get("today_pct"),
-                "up_prob": int(d.get("up_prob", 50) or 50),
-                "target_pct": float(d.get("target_pct", 1.0) or 1.0),
+                "up_prob": _prob_pct(d.get("up_prob")),
+                "target_pct": _num_or(d.get("target_pct"), 1.0),
                 "reason": str(d.get("reason", "")),
                 "picked_by": "ai",
                 "score": base.get("score"),
             })
+        if not out:
+            return _fallback_breakout(cands, top_n)
         return out
     except Exception as e:
         print(f"[closing_analyzer] Gemini breakout failed: {e}", flush=True)

@@ -17,6 +17,7 @@ watchlist_store.py
 
 from __future__ import annotations
 
+from radar.core import market_code as _mcode  # 代號 → TW / US (6 碼 / 帶字母的 ETF)
 import copy
 import datetime as dt
 import json
@@ -295,7 +296,11 @@ def _flush_state(state: Dict) -> bool:
                     for _k, _v in _pd_b.items():
                         if _k not in _u or str(_v) > str(_u[_k]):  # 同格式 ISO 字串比大小 = 比時間
                             _u[_k] = _v
-                    merged["slot_dedup"] = _u
+                    # 聯集之後再清一次超過 1 天的 claim (2026-12-15): 以前只在寫入方清,
+                    # 聯集又把雲端那份的舊 key (tw_open@日期 這種一天一個) 加回來 → 只增不減,
+                    # 約 60 天撐到 4 萬字, 超過 Sheets 單格上限後去重 / 每日上限全部凍結。
+                    from radar.core import push_dedup as _pdm
+                    merged["slot_dedup"] = _pdm._prune(_u)
             except Exception:
                 pass
             # gemini_usage: 每個 run 寫自己的紀錄, 兩個 run 同時存檔時取聯集 (否則會少算一次)
@@ -444,7 +449,7 @@ def load_watchlist_ids(market: Optional[str] = None) -> List[str]:
             if not sid:
                 continue
             if not mkt:
-                mkt = "TW" if sid.isdigit() else "US"
+                mkt = _mcode.detect_market(sid)
             if market and mkt != str(market).strip().upper():
                 continue
             if sid not in out:

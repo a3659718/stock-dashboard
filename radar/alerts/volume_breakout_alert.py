@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+from radar.core import market_code as _mcode  # 代號 → TW / US (6 碼 / 帶字母的 ETF)
 import datetime as dt
 from typing import Dict, List
 
@@ -73,6 +74,9 @@ def _scan_one_stock(sid: str, market: str = "TW") -> Dict | None:
             df = ds.fetch_yf_history(sid, period="90d", interval="1d")
         if df is None or df.empty or len(df) < 65:
             return None
+        from radar.core import clock as _clock
+        if not _clock.last_bar_is_today(df, market):
+            return None  # 最後一根是上個交易日 (休市 / 今天的 K 棒還沒出) → 不是今天的突破
         c = df["Close"].astype(float)
         v = df["Volume"].astype(float)
         cur = float(c.iloc[-1])
@@ -119,7 +123,7 @@ def check_volume_breakout() -> List[Dict]:
     try:
         # load_watchlist() 回的是 dict 陣列, 不是代號字串 → 一律走 load_watchlist_ids()
         for s in watchlist_store.load_watchlist_ids():
-            universe.append((s, "TW" if s.isdigit() else "US"))
+            universe.append((s, _mcode.detect_market(s)))
     except Exception:
         pass
     try:
@@ -127,7 +131,7 @@ def check_volume_breakout() -> List[Dict]:
         for h in holdings_store.load_holdings() or []:
             sid = str(h.get("stock_id", "")).strip().upper()
             if not sid: continue
-            mk = h.get("market", "TW" if sid.isdigit() else "US")
+            mk = h.get("market") or _mcode.detect_market(sid)
             universe.append((sid, mk))
     except Exception:
         pass

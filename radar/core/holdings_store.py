@@ -11,6 +11,7 @@ holdings_store.py
 
 from __future__ import annotations
 
+from radar.core import market_code as _mcode  # 代號 → TW / US (6 碼 / 帶字母的 ETF)
 import datetime as dt
 from radar.core import clock
 import json
@@ -47,7 +48,7 @@ def _normalize(d: Dict) -> Dict:
         # HIGH-C1 fix: 保留 market + stop_price 給 holdings_intraday_alert 用
         # market: 沒設則用 stock_id 自動判 (4-5 碼數字 → TW, 否則 US)
         "market": (str(d.get("market", "")).strip().upper() or
-                   ("TW" if str(d.get("stock_id", "")).strip().isdigit() else "US")),
+                   _mcode.detect_market(d.get("stock_id", ""))),
         "stop_price": d.get("stop_price"),
     }
     try:

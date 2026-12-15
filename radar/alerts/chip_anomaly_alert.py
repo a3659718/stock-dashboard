@@ -17,6 +17,7 @@ API:
 """
 from __future__ import annotations
 
+from radar.core import market_code as _mcode  # 代號 → TW / US (6 碼 / 帶字母的 ETF)
 import datetime as dt
 from typing import Dict, List
 
@@ -165,7 +166,7 @@ def check_chip_anomaly() -> List[Dict]:
         from radar.core import holdings_store
         for h in holdings_store.load_holdings() or []:
             sid = str(h.get("stock_id", "")).strip().upper()
-            mk = h.get("market", "TW" if sid.isdigit() else "US")
+            mk = h.get("market") or _mcode.detect_market(sid)
             if sid and mk == "TW":
                 universe.add(sid)
     except Exception:

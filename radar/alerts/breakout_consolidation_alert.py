@@ -75,6 +75,9 @@ def _scan_one_stock(sid: str) -> Optional[Dict]:
         df = ds.fetch_yf_history(sid, period="90d", interval="1d")
         if df is None or df.empty or len(df) < 22:
             return None
+        from radar.core import clock as _clock
+        if not _clock.last_bar_is_today(df, "US"):
+            return None  # 最後一根是上個交易日 (美股休市 / 今天的 K 棒還沒出)
         m = _calc_consolidation_metrics(df)
         if not m:
             return None

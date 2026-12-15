@@ -325,9 +325,16 @@ def _record_many(specs: List[Dict]) -> List[Optional[str]]:
     def _mutate(records: List[Dict]) -> int:
         # Dedup: 同一天 同一 stock_id + signal_type 只記一筆
         existing = {}
+        # 同一根價格日 K (extras.asof) 的同一檔同一訊號也只記一筆 (2026-12-15):
+        # 美股冬令時間 us_open (台北 22:59) 跟 us_mid (台北隔天 00:29) 跨過台北午夜,
+        # predicted_at 不同 → 同一檔 AI 潛力股、同一個價格基準被記兩筆, 準確率重複計算。
+        existing_asof = {}
         for r in records:
             if r.get("predicted_at") == today:
                 existing.setdefault((r.get("signal_type"), str(r.get("stock_id", ""))), r.get("id"))
+            _ra = (r.get("extras") or {}).get("asof") if isinstance(r.get("extras"), dict) else None
+            if _ra:
+                existing_asof.setdefault((r.get("signal_type"), str(r.get("stock_id", "")), _ra), r.get("id"))
         added = 0
         for i, sp in enumerate(specs):
             signal_type, stock_id = sp.get("signal_type"), sp.get("stock_id")
@@ -336,6 +343,10 @@ def _record_many(specs: List[Dict]) -> List[Optional[str]]:
             k = (signal_type, str(stock_id))
             if k in existing:
                 ids[i] = existing[k]  # 已存在 → 不變動
+                continue
+            _sa = (sp.get("extras") or {}).get("asof")
+            if _sa and (signal_type, str(stock_id), _sa) in existing_asof:
+                ids[i] = existing_asof[(signal_type, str(stock_id), _sa)]
                 continue
             rid = str(uuid.uuid4())[:8]
             eval_days = int(sp.get("evaluate_after_days", 3))
