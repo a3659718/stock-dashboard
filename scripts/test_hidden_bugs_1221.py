@@ -266,8 +266,8 @@ class SchedulerResumeTests(unittest.TestCase):
         runs = [
             {"id": 1, "conclusion": "success", "run_started_at": "2026-12-21T00:00:00Z",
              "updated_at": "2026-12-21T05:45:10Z"},
-            {"id": 2, "conclusion": "cancelled", "run_started_at": "2026-12-21T05:50:00Z",
-             "updated_at": "2026-12-21T05:50:05Z"},   # 排隊被取消, 不算
+            {"id": 2, "conclusion": "cancelled", "run_started_at": "2026-12-21T02:00:00Z",
+             "updated_at": "2026-12-21T05:50:05Z"},   # 排隊被取代 (顯示跑了 3 小時, 其實沒跑), 不算
         ]
         self.assertEqual(ps.latest_run_end(runs), dt.datetime(2026, 12, 21, 5, 45, 10, tzinfo=UTC))
 

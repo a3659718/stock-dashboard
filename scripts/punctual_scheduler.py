@@ -128,7 +128,9 @@ def latest_run_end(runs: List[Dict], self_run_id: str = "") -> Optional[dt.datet
     for r in runs:
         if str(r.get("id", "")) == str(self_run_id):
             continue
-        if r.get("conclusion") not in ("success", "failure", "cancelled", "timed_out"):
+        # cancelled = 排隊中被新 run 取代 (從沒跑過, 但 updated_at - run_started_at 可能好幾小時);
+        # 真的在跑的那輪不會被取消 (cancel-in-progress: false)
+        if r.get("conclusion") not in ("success", "failure", "timed_out"):
             continue
         try:
             t = dt.datetime.fromisoformat(str(r.get("updated_at", "")).replace("Z", "+00:00"))
