@@ -36,7 +36,9 @@ HELP_TEXT = (
     "/deep 代號 — 深度分析 (重大訊息、估值、K 線形態)\n"
     "/ai 代號 — AI 進出場建議 (目標價 / 停損)\n"
     "/wl — 我的自選股 (點一下就能查)\n"
-    "/add 代號 — 加入自選　/del 代號 — 移出自選\n\n"
+    "/add 代號 — 加入自選　/del 代號 — 移出自選\n"
+    "/closed — 標記台股今天停市 (颱風假), 推播就不會照常跑; "
+    "<code>/closed 明天</code>、<code>/closed 2027-08-01</code>、<code>/closed 取消</code>\n\n"
     "查詢結果下方有按鈕, 可以直接看籌碼、新聞、AI 分析或重新整理。"
 )
 
@@ -50,6 +52,7 @@ BOT_COMMANDS = [
     ("wl", "我的自選股"),
     ("add", "加入自選"),
     ("del", "移出自選"),
+    ("closed", "標記台股停市 (颱風假)"),
     ("help", "使用說明"),
 ]
 
@@ -62,7 +65,28 @@ _CMD_ALIASES = {
     "wl": "wl", "watchlist": "wl", "list": "wl", "自選": "wl",
     "add": "add", "del": "del", "remove": "del", "rm": "del",
     "help": "help", "start": "help", "menu": "help",
+    "closed": "closed", "typhoon": "closed", "停市": "closed", "颱風": "closed",
 }
+
+
+def parse_closed_arg(arg: str, today) -> Tuple[Optional[str], bool]:
+    """/closed 的參數 → (日期字串, closed?)。看不懂回 (None, True)。
+    ''/今天 → 今天; 明天/tomorrow → 明天; YYYY-MM-DD; 前面加「取消/off」= 取消標記。"""
+    import datetime as _d
+    a = (arg or "").strip().lower()
+    closed = True
+    for w in ("取消", "cancel", "off", "undo"):
+        if a.startswith(w):
+            closed, a = False, a[len(w):].strip()
+            break
+    if a in ("", "今天", "今日", "today"):
+        return today.isoformat(), closed
+    if a in ("明天", "明日", "tomorrow"):
+        return (today + _d.timedelta(days=1)).isoformat(), closed
+    try:
+        return _d.date.fromisoformat(a).isoformat(), closed
+    except ValueError:
+        return None, closed
 
 _TW_RE = re.compile(r"^\d{4,6}[A-Z]?$")
 _US_RE = re.compile(r"^[A-Z]{1,5}([.-][A-Z]{1,2})?$")

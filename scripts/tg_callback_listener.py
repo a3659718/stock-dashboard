@@ -315,6 +315,26 @@ def run_action(chat_id, action: str, market: str, sid: str) -> None:
         _slow(chat_id, market, sid, "AI 分析", lambda: tg_bot.fmt_ai(market, sid))
 
 
+def _handle_closed(arg: str) -> str:
+    """/closed — 颱風假等臨時停市 (行事曆不會有) 由用戶手動標記, holiday_check 會當休市。"""
+    from radar.core import clock as _clock
+    from radar.core import holiday_check as _hc
+    day, closed = tg_bot.parse_closed_arg(arg, _clock.tpe_today())
+    if not day:
+        return "看不懂日期。用法: /closed (今天)、/closed 明天、/closed 2027-08-01、/closed 取消"
+    if day < _clock.tpe_today_str():
+        return "⚠️ 不能標記過去的日期"
+    try:
+        days = _hc.set_manual_closed("TW", day, closed)
+    except Exception as e:
+        print(f"[tg_listener] closed save err: {e}", flush=True)
+        return "⚠️ 儲存失敗, 請稍後再試"
+    lst = "、".join(days) if days else "無"
+    if closed:
+        return f"🌀 已標記 {day} 台股停市, 當天台股推播會跳過。\n目前標記: {lst}"
+    return f"✅ 已取消 {day} 的停市標記。\n目前標記: {lst}"
+
+
 def handle_message(msg: dict) -> None:
     chat_id = ((msg.get("chat") or {}).get("id"))
     text = (msg.get("text") or "").strip()
@@ -341,6 +361,9 @@ def handle_message(msg: dict) -> None:
     if cmd == "wl":
         text, kb = tg_bot.fmt_watchlist()
         send(chat_id, text, kb)
+        return
+    if cmd == "closed":
+        send(chat_id, _handle_closed(arg))
         return
     r = tg_bot.resolve(arg)
     if r.get("error"):

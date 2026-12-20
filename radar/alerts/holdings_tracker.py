@@ -83,26 +83,59 @@ def save_predictions(holdings_results: List[Dict]) -> int:
 # ---------------------------------------------------------------------------
 # 2) 驗證預測 (隔日)
 # ---------------------------------------------------------------------------
-def _fetch_close(stock_id: str, date_str: str) -> Optional[float]:
-    """抓某天的收盤. 假日會 fallback 到最近交易日."""
-    for suffix in [".TW", ".TWO"]:
+def _daily_closes(stock_id: str, market: str) -> Dict[str, float]:
+    """最近一個月日線收盤 {YYYY-MM-DD (交易所當地日期): close}."""
+    suffixes = [".TW", ".TWO"] if market == "TW" else [""]
+    for suffix in suffixes:
         df = ds.fetch_yf_history(f"{stock_id}{suffix}", period="1mo", interval="1d")
         if df is None or df.empty:
             continue
         try:
             import pandas as pd
-            df = df.copy()
-            date_col = "Date" if "Date" in df.columns else df.columns[0]
-            df["_d"] = pd.to_datetime(df[date_col]).dt.date.astype(str)
-            row = df[df["_d"] == date_str]
-            if not row.empty:
-                return float(row["Close"].astype(float).iloc[-1])
-            # 該日無資料 (假日), 找前一個 close
-            df = df[df["_d"] <= date_str]
-            if not df.empty:
-                return float(df["Close"].astype(float).iloc[-1])
-        except Exception:
+            if "Date" in df.columns:
+                dates = pd.to_datetime(df["Date"])
+            elif "Datetime" in df.columns:
+                dates = pd.to_datetime(df["Datetime"])
+            else:
+                dates = pd.to_datetime(df.index)
+            out: Dict[str, float] = {}
+            for d, c in zip(list(dates), df["Close"].astype(float).tolist()):
+                if c == c and c > 0:  # 排除 NaN
+                    out[d.date().isoformat()] = float(c)
+            if out:
+                return out
+        except Exception as e:
+            print(f"[holdings_tracker] {stock_id}{suffix} 日線解析失敗: {e}", flush=True)
             continue
+    return {}
+
+
+def _market_closed_for(market: str, date_str: str) -> bool:
+    """date_str 那天的收盤是不是已經定案 (不是盤中還在跳的 K 棒)."""
+    today = clock.market_today(market)
+    if date_str < today.isoformat():
+        return True
+    if date_str > today.isoformat():
+        return False
+    now = clock.et_now() if market == "US" else clock.tpe_now()
+    mins = now.hour * 60 + now.minute
+    return mins >= (16 * 60 + 15 if market == "US" else 13 * 60 + 45)
+
+
+def _next_session_close(closes: Dict[str, float], pred_date: str, market: str):
+    """預測日之後第一個「有 K 棒」的交易日收盤 → (date_str, close) 或 None.
+
+    Bug fix (2026-12-21): 原本 _fetch_close 找不到該日就退回「該日以前最後一根」→
+    隔天剛好假日、或收盤時今天的 K 棒還沒出來, 會拿預測當天的收盤驗收 (漲跌 ≈ 0%);
+    而且只試 .TW / .TWO, 美股持倉永遠驗收不到。
+    台股: 預測在台股收盤後做, current_when_predicted 是預測日收盤 → 要找 > 預測日。
+    美股: 預測在台北下午 (美東凌晨) 做, 當時最新是美東「前一天」收盤 → 找 ≥ 預測日。
+    """
+    for d in sorted(closes):
+        if (d > pred_date) if market == "TW" else (d >= pred_date):
+            if not _market_closed_for(market, d):
+                return None
+            return d, closes[d]
     return None
 
 
@@ -113,8 +146,8 @@ def evaluate_pending_predictions() -> int:
     preds = tracker.setdefault("predictions", {})
 
     today = clock.tpe_today()  # 台北日期 (#16); 呼叫端都在台股盤中/盤後
-    today_str = today.strftime("%Y-%m-%d")
     validated = 0
+    cache: Dict[str, Dict[str, float]] = {}
 
     for date_str, day_preds in list(preds.items()):
         try:
@@ -124,35 +157,32 @@ def evaluate_pending_predictions() -> int:
         # 預測日 + 1 天才能驗證 (要等隔日收盤)
         if (today - pred_date).days < 1:
             continue
-        # 隔日的下個交易日 (簡單版: 預測日 +1 ~ +5 找最近的 close)
-        for delta in range(1, 6):
-            next_date = pred_date + dt.timedelta(days=delta)
-            if next_date.weekday() >= 5:
+        for sid, p in day_preds.items():
+            if p.get("validated"):
                 continue
-            next_date_str = next_date.strftime("%Y-%m-%d")
-            if next_date_str > today_str:
-                break
-            # 對每檔還沒驗證的, 抓 next_date close 比對
-            for sid, p in day_preds.items():
-                if p.get("validated"):
-                    continue
-                cur_when_pred = p.get("current_when_predicted")
-                if not cur_when_pred:
-                    continue
-                next_close = _fetch_close(sid, next_date_str)
-                if next_close is None:
-                    continue
-                actual_pct = (next_close / cur_when_pred - 1) * 100 if cur_when_pred > 0 else 0
-                actual_up = actual_pct > 0
-                predicted_up = (p.get("next_day_up_prob", 50) > 50)
-                p["actual_close"] = round(next_close, 2)
-                p["actual_pct"] = round(actual_pct, 2)
-                p["actual_up"] = actual_up
-                p["correct_direction"] = (actual_up == predicted_up)
-                p["validated"] = True
-                p["validated_date"] = next_date_str
-                validated += 1
-            break  # 只跑第一個交易日
+            cur_when_pred = p.get("current_when_predicted")
+            if not cur_when_pred:
+                continue
+            market = _mcode.detect_market(sid)
+            if market not in ("TW", "US"):
+                continue
+            key = f"{market}:{sid}"
+            if key not in cache:
+                cache[key] = _daily_closes(sid, market)
+            hit = _next_session_close(cache[key], date_str, market)
+            if hit is None:
+                continue
+            next_date_str, next_close = hit
+            actual_pct = (next_close / cur_when_pred - 1) * 100 if cur_when_pred > 0 else 0
+            actual_up = actual_pct > 0
+            predicted_up = (p.get("next_day_up_prob", 50) > 50)
+            p["actual_close"] = round(next_close, 2)
+            p["actual_pct"] = round(actual_pct, 2)
+            p["actual_up"] = actual_up
+            p["correct_direction"] = (actual_up == predicted_up)
+            p["validated"] = True
+            p["validated_date"] = next_date_str
+            validated += 1
 
     tracker["predictions"] = preds
     state["holdings_tracker"] = tracker
@@ -222,6 +252,37 @@ def accuracy_summary(lookback_days: int = 30) -> Dict:
 # ---------------------------------------------------------------------------
 # 4) 同步停損價
 # ---------------------------------------------------------------------------
+def _f(v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _ratchet_stop(existing: Dict, suggested: float) -> Optional[float]:
+    """決定新的停損價. None = 保留現有 (不更新).
+
+    Bug fix (2026-12-21): 原本每天收盤直接用當日建議覆蓋 → 規則式備案是「現價 × 0.93」,
+    股價每天小跌, 停損就跟著往下移, 永遠不會被「跌破」; TG「🛡️ 設停損」也隔天就被蓋掉。
+    規則:
+      - 用戶手動設的 (source == "tg_button") → 不覆蓋
+      - 其餘只能上調不能下調 (trailing stop)
+      - 例外: 舊停損已經被跌破且推過警報 (fired_date ≥ set_date) → 用戶已知情, 允許重設,
+        否則之後每天都會重推同一個跌破警報
+    """
+    if not isinstance(existing, dict) or not existing:
+        return suggested
+    if existing.get("source") == "tg_button":
+        return None
+    old = _f(existing.get("stop_loss"))
+    if old <= 0:
+        return suggested
+    fired = str(existing.get("fired_date") or "")
+    if fired and fired >= str(existing.get("set_date") or ""):
+        return suggested
+    return max(old, suggested)
+
+
 def update_stop_loss_state(holdings_results: List[Dict]) -> int:
     """從 Gemini 結果同步每檔的停損價到 state, 給 check_stop_loss_breaches 用."""
     if not holdings_results:
@@ -237,15 +298,25 @@ def update_stop_loss_state(holdings_results: List[Dict]) -> int:
             continue
         adv = h.get("advice", {}) or {}
         sl = adv.get("stop_loss")
-        if sl and float(sl) > 0:
-            existing = sl_state.get(sid, {})
+        try:
+            sl = float(sl) if sl else 0.0
+        except (TypeError, ValueError):
+            sl = 0.0
+        if sl > 0:
+            existing = sl_state.get(sid) or {}
+            new_sl = _ratchet_stop(existing, sl)
+            if new_sl is None:
+                continue  # 用戶在 TG 手動設的停損, 不讓每日建議覆蓋
             sl_state[sid] = {
-                "stop_loss": float(sl),
-                "name": h.get("name", ""),
-                "set_date": today_str,
+                "stop_loss": new_sl,
+                "name": h.get("name", "") or existing.get("name", ""),
+                # 停損沒變就保留原設定日 (警報裡顯示「X 日設定」才對)
+                "set_date": (existing.get("set_date") or today_str)
+                            if new_sl == _f(existing.get("stop_loss")) else today_str,
                 # 保留 fired 紀錄, 避免 Gemini 重設停損後同日再推一次
                 "fired_date": existing.get("fired_date", ""),
                 "near_stop_fired_date": existing.get("near_stop_fired_date", ""),
+                "suggested": sl,  # 當天建議值 (診斷用)
             }
             n += 1
     tracker["stop_loss"] = sl_state
@@ -283,10 +354,20 @@ def check_stop_loss_breaches() -> List[Dict]:
         sid = str(h.get("stock_id", ""))
         if not sid:
             continue
-        sl_info = sl_state.get(sid)
-        if not sl_info or not sl_info.get("stop_loss"):
+        sl_info = sl_state.get(sid) or sl_state.get(sid.upper())
+        # Bug fix (2026-12-21): 原本只看 Gemini / TG 寫進 state 的停損, 完全不讀持倉自己的
+        # stop_price (網頁「持倉」設定的停損) → 用戶設了停損卻只有 intraday 模組偶爾會提。
+        # 優先序: 持倉 stop_price > state 裡的停損。
+        user_stop = _f(h.get("stop_price"))
+        if user_stop > 0:
+            if not isinstance(sl_info, dict):
+                sl_info = {"name": h.get("name", ""), "set_date": ""}
+                sl_state[sid] = sl_info
+            stop_loss = user_stop
+        elif not sl_info or not _f(sl_info.get("stop_loss")):
             continue  # 還沒設過停損 (Gemini 沒跑過)
-        stop_loss = float(sl_info["stop_loss"])
+        else:
+            stop_loss = _f(sl_info["stop_loss"])
         # fired_date 對 breach 是「真的破」, near_stop_fired_date 是「預警」
         fired_breach = sl_info.get("fired_date") == today_str
         fired_near = sl_info.get("near_stop_fired_date") == today_str

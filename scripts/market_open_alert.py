@@ -1648,6 +1648,12 @@ def main() -> int:
             # 一樣: 全部健康只印 log 不推播, 有異常 (🟡/🔴) 才真的推播提醒。
             if all_healthy:
                 print("[heartbeat] 全部健康, 只留 console log, 不推播", flush=True)
+                # 健康也登記今日已跑 → 準時排程 + cron 備援不會各探一次 (各燒一次 Gemini)
+                try:
+                    from radar.core import push_dedup as _pd_hb
+                    _pd_hb.claim_day("heartbeat")
+                except Exception as _hbe2:
+                    print(f"[heartbeat] claim_day fail (non-fatal): {_hbe2}", flush=True)
                 return 0
             ok, info = notifier.send_message(msg)
             print(f"Heartbeat TG: ok={ok}, info={info}")
@@ -1932,6 +1938,16 @@ def main() -> int:
         try:
             from radar.alerts import news_event_alert as _ne
             news_event_alerts = _ne.check_news_events() or []
+            # Bug fix (2026-12-21): 原本先跑 Gemini 影響分析才在 send_message 被 push_cap 擋,
+            # 擋下後 unmark 又清掉 last_batch_at → 每日上限滿了之後每 tick 都白燒一次 Gemini。
+            # 同 trump_policy / analyst_insider: 上限已滿就不 claim、不跑 Gemini。
+            try:
+                from radar.core import push_cap as _pc_ne
+                if news_event_alerts and not _pc_ne.would_allow("news_event"):
+                    print("[news event] 今日推播上限已滿 → 不跑 Gemini、不 claim", flush=True)
+                    news_event_alerts = []
+            except Exception as _pce:
+                print(f"[news event] push_cap 預檢失敗 (照常): {_pce}", flush=True)
             if news_event_alerts:
                 print(
                     f"[news event] triggered {len(news_event_alerts)} 則: "

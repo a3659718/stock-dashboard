@@ -98,6 +98,51 @@ def dispatch(repo: str, token: str, workflow: str, ref: str, inputs: Dict) -> Tu
     return False, last
 
 
+def prev_run_end(repo: str, token: str, self_run_id: str = "") -> Optional[dt.datetime]:
+    """上一輪 (已結束的) 排程器何時結束 — 沒有 after 時用來接手 (2026-12-21)。
+
+    Bug fix: 斷鏈保險 cron 或 push 觸發的 run 會「取代」排隊中的接力 run, 而接力 run 才帶
+    after → 新一輪不知道上一輪做到哪, 一律補最近 10 分鐘 → 上一輪剛觸發過的 slot 再觸發一次。
+    上一輪會睡到自己的時限才結束, 所以它的結束時間 ≈ 它負責到的時間。查不到回 None (照舊補 10 分)。
+    """
+    url = (f"https://api.github.com/repos/{repo}/actions/workflows/{SELF_WORKFLOW}/runs"
+           f"?status=completed&per_page=5")
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "stock-dashboard-punctual-scheduler",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode())
+    except Exception as e:
+        print(f"[scheduler] 查上一輪失敗 (照舊補最近 {CATCH_UP_MIN} 分): {e}", flush=True)
+        return None
+    return latest_run_end(data.get("workflow_runs") or [], self_run_id)
+
+
+def latest_run_end(runs: List[Dict], self_run_id: str = "") -> Optional[dt.datetime]:
+    """從 runs API 結果挑出最近一個「真的跑過一輪」的結束時間."""
+    best = None
+    for r in runs:
+        if str(r.get("id", "")) == str(self_run_id):
+            continue
+        if r.get("conclusion") not in ("success", "failure", "cancelled", "timed_out"):
+            continue
+        try:
+            t = dt.datetime.fromisoformat(str(r.get("updated_at", "")).replace("Z", "+00:00"))
+            started = dt.datetime.fromisoformat(str(r.get("run_started_at", "")).replace("Z", "+00:00"))
+        except ValueError as e:
+            print(f"[scheduler] run {r.get('id')} 時間格式不符, 略過: {e}", flush=True)
+            continue
+        if (t - started).total_seconds() < 300:
+            continue  # 排隊被取消 / 秒退的 run 沒有負責任何 slot
+        if best is None or t > best:
+            best = t
+    return best
+
+
 def _fmt(t: dt.datetime) -> str:
     return (t + dt.timedelta(hours=8)).strftime("%m-%d %H:%M 台北")
 
@@ -109,7 +154,7 @@ def print_plan(items: List[Tuple[dt.datetime, Dict]]) -> None:
 
 def run(run_minutes: int, repo: str, token: str, ref: str, now_fn=lambda: dt.datetime.now(UTC),
         sleep_fn=time.sleep, dispatch_fn=dispatch, self_chain: bool = True,
-        after: Optional[dt.datetime] = None) -> int:
+        after: Optional[dt.datetime] = None, prev_end_fn=None) -> int:
     """after: 上一輪負責到的時間 (接力時由上一輪傳入); 從這個時間之後的 slot 才由本輪負責,
     避免交接時重複觸發。沒有 (第一輪 / 斷鏈後重啟) 就補最近 CATCH_UP_MIN 分鐘。"""
     slots = load_slots()
@@ -124,6 +169,12 @@ def run(run_minutes: int, repo: str, token: str, ref: str, now_fn=lambda: dt.dat
     window_start = started - dt.timedelta(minutes=CATCH_UP_MIN)
     if after is not None and started - dt.timedelta(hours=1) <= after <= started:
         window_start = after  # 上一輪做到 after 為止, 從這裡接手 (含交接空檔)
+    elif prev_end_fn is not None:
+        prev_end = prev_end_fn()
+        if prev_end is not None and window_start < prev_end <= started:
+            # 上一輪剛結束 (被 cron / push 的 run 接手) → 從它結束前 15 秒接, 不重觸發
+            window_start = max(window_start, prev_end - dt.timedelta(seconds=15))
+            print(f"[scheduler] 沒有 after, 上一輪 {_fmt(prev_end)} 結束 → 從那裡接手", flush=True)
     plan = fire_times(slots, window_start, deadline)
     print(f"[scheduler] 本輪 {_fmt(started)} ~ {_fmt(deadline)}, 共 {len(plan)} 次觸發:", flush=True)
     print_plan(plan)
@@ -173,7 +224,9 @@ def main() -> int:
             after = after if after.tzinfo else after.replace(tzinfo=UTC)
         except ValueError:
             after = None
-    return run(args.run_minutes, repo, token, ref, self_chain=not args.no_chain, after=after)
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    return run(args.run_minutes, repo, token, ref, self_chain=not args.no_chain, after=after,
+               prev_end_fn=(lambda: prev_run_end(repo, token, run_id)) if after is None else None)
 
 
 if __name__ == "__main__":

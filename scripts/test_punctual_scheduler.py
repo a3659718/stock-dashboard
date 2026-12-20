@@ -28,7 +28,7 @@ class FireTimeTests(unittest.TestCase):
         # 2026-11-28 (週六) 台北 08:00~16:00 → 平日 slot 都不該觸發
         got = self._names_between(dt.datetime(2026, 11, 28, 0, 0, tzinfo=UTC),
                                   dt.datetime(2026, 11, 28, 8, 0, tzinfo=UTC))
-        self.assertEqual(got, [])
+        self.assertEqual([g for g in got if g[1] != "heartbeat"], [])  # heartbeat 每天都跑
 
     def test_us_dst_shift(self):
         # us_open 09:59 美東: 夏令 (2026-10-30 EDT) = 13:59 UTC; 冬令 (2026-11-30 EST) = 14:59 UTC

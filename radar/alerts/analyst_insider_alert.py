@@ -20,6 +20,8 @@ API:
 """
 from __future__ import annotations
 
+import re
+
 from radar.core import market_code as _mcode  # 代號 → TW / US (6 碼 / 帶字母的 ETF)
 import datetime as dt
 from typing import Dict, List
@@ -153,7 +155,15 @@ def _alert_key(a: Dict) -> str:
     sym = a.get("symbol", "")
     if a.get("type") == "analyst_upgrade":
         return f"analyst:{sym}:{a.get('period','')}"
-    return f"insider:{sym}:{a.get('filing_date','')}"
+    # Bug fix (2026-12-21): 原本只到揭露日 → 同一天兩位內部人各自申報買進, 第二筆被當重複。
+    # 第四段加申報人 (去掉冒號, 不影響 _prune_keys 用第三段比日期)。
+    who = re.sub(r"[:\s]+", "_", str(a.get("name", "") or "").strip().upper())[:40]
+    return f"insider:{sym}:{a.get('filing_date','')}:{who}"
+
+
+def _legacy_insider_key(a: Dict) -> str:
+    """舊版三段式 key (部署前已推過的申報) — 只用來比對, 不再寫入."""
+    return f"insider:{a.get('symbol','')}:{a.get('filing_date','')}"
 
 
 def _prune_keys(keys) -> set:
@@ -227,7 +237,8 @@ def check_analyst_insider() -> List[Dict]:
                 items = fut.result()
                 for it in items:
                     it["type"] = "insider_buy"
-                    if _alert_key(it) not in alerted:
+                    if (_alert_key(it) not in alerted
+                            and _legacy_insider_key(it) not in alerted):
                         alerts.append(it)
             except Exception:
                 pass

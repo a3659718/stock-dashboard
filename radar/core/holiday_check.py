@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import functools
-from typing import Optional, Set
+from typing import Dict, List, Optional, Set
 
 # ---------------------------------------------------------------------------
 # 嘗試載入 pandas_market_calendars (自動化來源)
@@ -98,15 +98,20 @@ TW_HOLIDAYS_FALLBACK: Set[str] = {
     "2026-06-19",                                                     # 端午節
     "2026-09-25",                                                     # 中秋節
     "2026-10-09",                                                     # 雙十節
-    # 2027
+    # 2027 — 2026-12-21 修正: 原本春節抓成 2/8~2/15 (實際 2/11 已開紅盤), 5/1 是週六
+    # (勞動節改 4/30 休), 漏了 228 補假 3/1、教師節 9/28、光復節補假 10/25。
+    # 依 exchange_calendars XTAI 逐日比對 + 證交所春節公告 (2/1 封關, 2/2~2/3 只辦交割不交易)。
     "2027-01-01",
-    "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11",
-    "2027-02-12", "2027-02-15", "2027-02-26",
-    "2027-04-02", "2027-04-05",
-    "2027-05-01",  # ← 這就是去年同 user 抱怨「5/1 還跳警報」的 root cause
-    "2027-06-09",
-    "2027-09-15",
-    "2027-10-08", "2027-10-11",
+    "2027-02-02", "2027-02-03", "2027-02-04", "2027-02-05",
+    "2027-02-08", "2027-02-09", "2027-02-10",                          # 春節 (2/11 開紅盤)
+    "2027-03-01",                                                     # 228 補假
+    "2027-04-05",                                                     # 清明
+    "2027-04-30",                                                     # 勞動節 (5/1 週六)
+    "2027-06-09",                                                     # 端午
+    "2027-09-15",                                                     # 中秋
+    "2027-09-28",                                                     # 教師節
+    "2027-10-11",                                                     # 雙十補假
+    "2027-10-25",                                                     # 光復節
 }
 US_HOLIDAYS_FALLBACK: Set[str] = {
     # 2026 (NYSE)
@@ -184,6 +189,58 @@ KR_HOLIDAYS_FALLBACK |= {
     "2027-12-27", "2027-12-31",
 }
 
+# 行事曆套件沒有、但確定不交易的日子 (優先於 pmc)。
+# 春節封關後「只辦結算交割」的日子 exchange_calendars 會當成交易日。
+EXTRA_CLOSED: Dict[str, Set[str]] = {
+    "TW": {"2027-02-02", "2027-02-03"},
+}
+
+_OVERRIDE_TTL_SEC = 300
+_override_cache: Dict[str, object] = {"ts": 0.0, "data": {}}
+
+
+def _manual_closed_days(market: str) -> Set[str]:
+    """用戶在 Telegram 用 /closed 標記的停市日 (颱風假等臨時停市, 行事曆不會有)。
+    存在 monitor_state["market_closed_override"] = {"TW": ["YYYY-MM-DD", ...]}; 5 分鐘快取。
+    讀不到 state 一律當沒有 (不能因為這個讓整個系統以為休市)。"""
+    import time as _t
+    now = _t.time()
+    if now - float(_override_cache["ts"]) > _OVERRIDE_TTL_SEC:
+        data: dict = {}
+        try:
+            from radar.core import watchlist_store
+            raw = (watchlist_store.load_monitor_state() or {}).get("market_closed_override")
+            if isinstance(raw, dict):
+                data = raw
+        except Exception as e:
+            print(f"[holiday_check] 讀手動停市標記失敗 (當作沒有): {e}", flush=True)
+            data = {}
+        _override_cache.update({"ts": now, "data": data})
+    days = (_override_cache["data"] or {}).get(market.upper()) or []
+    return {str(d) for d in days} if isinstance(days, list) else set()
+
+
+def set_manual_closed(market: str, date_str: str, closed: bool = True) -> List[str]:
+    """新增 / 取消一個手動停市日, 回傳該市場目前的清單 (只保留今天以後)。"""
+    from radar.core import watchlist_store
+    st = watchlist_store.load_monitor_state() or {}
+    ov = st.get("market_closed_override")
+    if not isinstance(ov, dict):
+        ov = {}
+    m = market.upper()
+    today = _today_for_market(m).strftime("%Y-%m-%d")
+    days = {str(d) for d in (ov.get(m) or []) if str(d) >= today}
+    if closed:
+        days.add(date_str)
+    else:
+        days.discard(date_str)
+    ov[m] = sorted(days)
+    st["market_closed_override"] = ov
+    watchlist_store.save_monitor_state(st, immediate=True)
+    _override_cache.update({"ts": 0.0, "data": {}})
+    return ov[m]
+
+
 _FALLBACK_MAP = {
     "TW": TW_HOLIDAYS_FALLBACK,
     "US": US_HOLIDAYS_FALLBACK,
@@ -233,6 +290,12 @@ def is_market_closed_today(market: str, today: Optional[dt.date] = None) -> bool
 
     market_upper = market.upper()
     date_str = today.strftime("%Y-%m-%d")
+
+    # 1b. 行事曆沒有的停市 (春節只辦交割日 / 颱風假手動標記)
+    if date_str in EXTRA_CLOSED.get(market_upper, set()):
+        return True
+    if date_str in _manual_closed_days(market_upper):
+        return True
 
     # 2. 優先 pandas_market_calendars 自動判斷
     exchange = EXCHANGE_MAP.get(market_upper)

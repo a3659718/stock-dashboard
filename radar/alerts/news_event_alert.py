@@ -68,7 +68,7 @@ KEYWORDS_ZH = [
 # 全域 throttle
 NEWS_DEDUP_KEEP_DAYS = 3  # 去重 hash 保留天數 (> 資料源回看的 2 天)
 NEWS_AI_WAIT_MAX_MIN = 45  # 急報等 AI 分析最多等這麼久, 之後不帶 AI 直接送
-NEWS_COOLDOWN_MIN = 30
+NEWS_COOLDOWN_MIN = 25  # 2026-12-21: 原 30 = monitor 間隔, 下一輪常差幾秒被擋 → 延後一小時
 NEWS_MAX_PER_BATCH = 3  # 一次推播最多 N 則新聞 (減量: 聚焦最重大幾則, 文字才放得完整不截斷)
 
 

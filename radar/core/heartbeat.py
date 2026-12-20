@@ -184,6 +184,11 @@ def _esc_hb(s) -> str:
         return _h.escape(str(s if s is not None else ""), quote=False)
 
 
+def watchlist_store_state() -> dict:
+    from radar.core import watchlist_store
+    return watchlist_store.load_monitor_state() or {}
+
+
 def build_heartbeat_message() -> Tuple[str, bool]:
     """跑全部 health check, 組成 TG 訊息 (HTML).
 
@@ -218,6 +223,18 @@ def build_heartbeat_message() -> Tuple[str, bool]:
     if _gm_fail:
         gm_ok = False
         gm_info = f"{gm_info} · 昨日有 {_gm_fail} 次呼叫失敗 (可能撞到免費額度上限)"
+    # 過去 24h 推播失敗 (2026-12-21): 原本健康日報完全不看推播有沒有送成功, 而會檢查這項的
+    # daily_selfcheck.py 沒被任何排程執行 → TG 一直送不出去時, 日報照樣判「全部健康」不推。
+    push_fail, push_total, push_worst = 0, 0, ""
+    try:
+        from radar.core import system_health as _sh2
+        _p24 = _sh2._summarize_push_history(watchlist_store_state(), hours=24)
+        push_fail = int(_p24.get("fail", 0) or 0)
+        push_total = int(_p24.get("total", 0) or 0)
+        push_worst = ", ".join(f"{k}×{v.get('fail', 0)}"
+                               for k, v in (_p24.get("by_type") or {}).items() if v.get("fail"))
+    except Exception as _pe:
+        print(f"[heartbeat] push history read fail: {_pe}", flush=True)
     all_critical_ok = yf_ok and fm_ok and tg_ok  # Gemini / state 是 nice-to-have
     overall_icon = "🟢" if all_critical_ok and st_ok else ("🟡" if all_critical_ok else "🔴")
 
@@ -234,6 +251,9 @@ def build_heartbeat_message() -> Tuple[str, bool]:
         f"  {('✅' if gm_ok else '❌')} Gemini — {_esc_hb(gm_info)}",
         *([f"     {_esc_hb(_gm_usage)}"] if _gm_usage else []),
         f"  {('✅' if tg_ok else '❌')} Telegram — {_esc_hb(tg_info)}",
+        f"  {('✅' if not push_fail else '❌')} 過去 24h 推播 — "
+        f"{push_total - push_fail} 成功 / {push_fail} 失敗"
+        + (f" ({_esc_hb(push_worst)})" if push_worst else ""),
         "",
         "<b>State 持久化</b>",
         f"  {('✅' if st_ok else '⚠️')} {_esc_hb(st_info)}",
@@ -270,7 +290,10 @@ def build_heartbeat_message() -> Tuple[str, bool]:
             "你會收到大量重複警報. 請設定 Google Sheets credentials.</i>"
         )
 
-    all_healthy = all_critical_ok and st_ok and not _gm_fail  # 昨日 Gemini 有失敗也要推出來讓使用者知道
+    if push_fail:
+        overall_icon = "🔴"
+        lines[0] = f"<b>{overall_icon} 系統健康日報</b>"
+    all_healthy = all_critical_ok and st_ok and not _gm_fail and not push_fail  # 昨日 Gemini 有失敗也要推出來讓使用者知道
 
     # M3 fix: 走 byte-length truncate, 避免 ETF 監控擴張後超過 TG 4096 byte 上限
     try:

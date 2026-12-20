@@ -36,7 +36,7 @@ from radar.core import holdings_store
 
 HI_TODAY_DROP_PCT = -3.0       # 今日跌幅警戒
 HI_DRAWDOWN_FROM_HIGH = -5.0   # 從早高點回吐警戒
-HI_COOLDOWN_MIN = 30           # 兩批推播間最少間隔
+HI_COOLDOWN_MIN = 25           # 兩批推播間最少間隔 (2026-12-21: 原 30 = monitor 間隔, 下一輪常被擋)
 
 
 def _is_tw_session() -> bool:
@@ -140,13 +140,18 @@ def _eval_holding_intraday(h: Dict) -> Optional[Dict]:
         drawdown_from_high = (current / today_high - 1) * 100 if today_high > 0 else 0
 
         # 觸發條件
+        # trigger_kinds 與 triggers 一一對應; per-stock 每日上限按「種類」算 (見 _kind_key)
         triggers = []
+        kinds = []
         if today_pct <= HI_TODAY_DROP_PCT:
             triggers.append(f"今日大跌 {today_pct:+.2f}%")
+            kinds.append("drop")
         if drawdown_from_high <= HI_DRAWDOWN_FROM_HIGH:
             triggers.append(f"從高點回吐 {drawdown_from_high:.2f}%")
+            kinds.append("drawdown")
         if stop_price and current <= float(stop_price):
             triggers.append(f"跌破停損 {stop_price}")
+            kinds.append("stop")
 
         if not triggers:
             return None
@@ -161,11 +166,16 @@ def _eval_holding_intraday(h: Dict) -> Optional[Dict]:
             "drawdown_from_high_pct": round(drawdown_from_high, 2),
             "stop_price": stop_price,
             "triggers": triggers,
+            "trigger_kinds": kinds,
             "severity": "severe" if (today_pct <= -5 or drawdown_from_high <= -7) else "medium",
         }
     except Exception as e:
         print(f"[holdings_intraday] {sid} 評估失敗: {e}", flush=True)
         return None
+
+
+def _kind_key(stock_id: str, kind: str) -> str:
+    return f"{stock_id}|{kind}"
 
 
 def check_holdings_intraday_risk() -> List[Dict]:
@@ -217,13 +227,14 @@ def check_holdings_intraday_risk() -> List[Dict]:
             "last_batch_at": None,
         })
 
-    # 全域 cooldown
+    # 全域 cooldown — 冷卻中仍要評估, 因為「跌破停損」不受冷卻限制 (2026-12-21)
+    in_cooldown = False
     last_batch = hi_state.get("last_batch_at")
     if last_batch:
         try:
             ts = dt.datetime.fromisoformat(last_batch)
             if (now_utc - ts).total_seconds() < HI_COOLDOWN_MIN * 60:
-                return []
+                in_cooldown = True
         except Exception:
             pass
 
@@ -239,9 +250,28 @@ def check_holdings_intraday_risk() -> List[Dict]:
     if not alerts:
         return []
 
-    # 過濾已推過的 (per-stock daily cap 1)
+    # 過濾已推過的 — Bug fix (2026-12-21): 原本 per-stock 每日 1 則不分種類, 早上推過
+    # 「今日大跌」後, 下午跌破用戶停損價就被吞掉。改成每檔「每種觸發」每日 1 則;
+    # 舊格式 (只有 stock_id) 視為 drop/drawdown 已推, 但不擋 stop。
     stocks_alerted = set(hi_state.get("stocks_alerted") or [])
-    fresh = [a for a in alerts if a["stock_id"] not in stocks_alerted]
+    fresh = []
+    for a in alerts:
+        kinds = a.get("trigger_kinds") or []
+        trig = a.get("triggers") or []
+        keep = []
+        for i, k in enumerate(kinds):
+            if _kind_key(a["stock_id"], k) in stocks_alerted:
+                continue
+            if k != "stop" and a["stock_id"] in stocks_alerted:
+                continue  # 舊格式紀錄
+            if in_cooldown and k != "stop":
+                continue
+            keep.append(i)
+        if not keep:
+            continue
+        a["trigger_kinds"] = [kinds[i] for i in keep]
+        a["triggers"] = [trig[i] for i in keep if i < len(trig)]
+        fresh.append(a)
 
     # 給每檔 alert 加 entry_label (推播裡顯示「該檔現在減碼/出場/加碼」)
     if fresh:
@@ -274,7 +304,9 @@ def mark_alerts_sent(alerts: List[Dict]) -> None:
             hi_state.update({"date": today_str, "stocks_alerted": [], "last_batch_at": None})
         stocks_alerted = set(hi_state.get("stocks_alerted") or [])
         for a in alerts:
-            stocks_alerted.add(a["stock_id"])
+            kinds = a.get("trigger_kinds") or ["drop", "drawdown"]
+            for k in kinds:
+                stocks_alerted.add(_kind_key(a["stock_id"], k))
         hi_state["stocks_alerted"] = sorted(stocks_alerted)
         hi_state["last_batch_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         state["holdings_intraday_alert"] = hi_state
