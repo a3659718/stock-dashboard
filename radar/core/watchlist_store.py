@@ -400,24 +400,82 @@ def _atomic_write_text(path: Path, blob: str) -> None:
 # ---------------------------------------------------------------------------
 # Watchlist (15 檔上限)
 # ---------------------------------------------------------------------------
-def load_watchlist() -> List[Dict]:
-    """讀取自選股. 優先 Google Sheets, fallback local JSON."""
-    sheet = _get_sheet("watchlist")
-    if sheet is not None:
+def sheets_configured() -> bool:
+    return bool(ds._secret("GCP_SERVICE_ACCOUNT_JSON") and ds._secret("GOOGLE_SHEETS_ID"))
+
+
+def read_sheet_records(get_sheet, tag: str, attempts: int = 3) -> tuple:
+    """讀整張表 → (狀態, rows)。狀態: "ok" / "none" (沒設定 Sheets) / "error" (有設定但讀不到)。
+
+    Bug fix (2026-12-23): 原本讀失敗 (429 / 逾時) 被吞掉、退回本機檔 (雲端重啟後不存在) 當成
+    空清單, 接著新增 / 刪除一檔就把整張表覆寫成只剩那一檔 → 自選股 / 持倉全部消失。
+    現在編輯前一定要先確定讀到了, 讀不到就不寫。
+    """
+    import time as _time
+    err = None
+    for i in range(attempts):
         try:
-            data = sheet.get_all_records(numericise_ignore=["all"])  # 保留 0050 這類前導零代號
-            if data:
-                return [_normalize_item(d) for d in data][:MAX_WATCHLIST]
-        except Exception:
-            pass
-    # Fallback: local
+            sheet = get_sheet()
+            if sheet is not None:
+                return "ok", sheet.get_all_records(numericise_ignore=["all"])  # 保留 0050 前導零
+            if not sheets_configured():
+                return "none", []
+            err = "無法連線到 Google Sheets"
+        except Exception as e:
+            err = e
+        if i < attempts - 1:
+            _time.sleep(1 + i)
+    print(f"[watchlist_store] {tag} 讀取失敗: {err}", flush=True)
+    return "error", []
+
+
+def write_sheet_records(get_sheet, tag: str, cols: List[str], items: List[Dict], max_rows: int) -> bool:
+    """寫整張表; 沒設定 Sheets 算成功 (只存本機), 有設定但寫不進去回 False。"""
+    import time as _time
+    err = None
+    for i in range(3):
+        try:
+            sheet = get_sheet()
+            if sheet is not None:
+                _write_sheet_grid(sheet, cols, items, max_rows)
+                return True
+            if not sheets_configured():
+                return True
+            err = "無法連線到 Google Sheets"
+        except Exception as e:
+            err = e
+        if i < 2:
+            _time.sleep(1 + i)
+    print(f"[watchlist_store] {tag} 寫入失敗: {err}", flush=True)
+    return False
+
+
+def _load_local_watchlist() -> List[Dict]:
     if WATCHLIST_FILE.exists():
         try:
             data = json.loads(WATCHLIST_FILE.read_text(encoding="utf-8"))
             return [_normalize_item(d) for d in data][:MAX_WATCHLIST]
-        except Exception:
-            return []
+        except Exception as e:
+            print(f"[watchlist_store] 本機自選股讀取失敗: {e}", flush=True)
     return []
+
+
+def _load_watchlist_for_edit() -> Optional[List[Dict]]:
+    """編輯用: 讀不到雲端資料回 None (呼叫端必須放棄存檔)。"""
+    status, data = read_sheet_records(lambda: _get_sheet("watchlist"), "watchlist")
+    if status == "error":
+        return None
+    if data:
+        return [_normalize_item(d) for d in data][:MAX_WATCHLIST]
+    return _load_local_watchlist()
+
+
+def load_watchlist() -> List[Dict]:
+    """讀取自選股 (顯示用). 優先 Google Sheets, fallback local JSON."""
+    status, data = read_sheet_records(lambda: _get_sheet("watchlist"), "watchlist", attempts=2)
+    if data:
+        return [_normalize_item(d) for d in data][:MAX_WATCHLIST]
+    return _load_local_watchlist()
 
 
 def load_watchlist_ids(market: Optional[str] = None) -> List[str]:
@@ -487,7 +545,10 @@ def save_watchlist(items: List[Dict]) -> bool:
     items = items[:MAX_WATCHLIST]
     items = [_normalize_item(d) for d in items]
 
-    # Local (atomic)
+    # 先寫 Sheets: 失敗就回 False, 本機檔也不動 (否則畫面說「已新增」, 重新整理又不見)
+    cols = ["stock_id", "name", "market", "entry_price", "added_date"]
+    if not write_sheet_records(lambda: _get_sheet("watchlist"), "watchlist", cols, items, MAX_WATCHLIST):
+        return False
     try:
         _atomic_write_text(
             WATCHLIST_FILE,
@@ -495,23 +556,16 @@ def save_watchlist(items: List[Dict]) -> bool:
         )
     except Exception as _e:
         print(f"[watchlist_store] local write failed: {_e}", flush=True)
-
-    # Sheets
-    sheet = _get_sheet("watchlist")
-    if sheet is not None:
-        try:
-            cols = ["stock_id", "name", "market", "entry_price", "added_date"]
-            _write_sheet_grid(sheet, cols, items, MAX_WATCHLIST)
-            return True
-        except Exception as _e:
-            print(f"[watchlist_store] gsheets save_watchlist failed: {_e}", flush=True)
+        return sheets_configured()
     return True
 
 
 def add_to_watchlist(stock_id: str, name: str = "", market: str = "TW",
                       entry_price: Optional[float] = None) -> bool:
-    """加 1 檔. 已存在則更新."""
-    items = load_watchlist()
+    """加 1 檔. 已存在則更新. 回 False = 已滿, 或 Google Sheets 讀寫失敗 (原清單不動)."""
+    items = _load_watchlist_for_edit()
+    if items is None:
+        return False
     sid = str(stock_id).strip().upper()
     if not sid:
         return False
@@ -538,10 +592,13 @@ def add_to_watchlist(stock_id: str, name: str = "", market: str = "TW",
 
 
 def remove_from_watchlist(stock_id: str) -> bool:
-    items = load_watchlist()
+    items = _load_watchlist_for_edit()
+    if items is None:
+        return False
     sid = str(stock_id).strip().upper()
     items = [i for i in items if str(i.get("stock_id", "")).upper() != sid]
-    save_watchlist(items)
+    if not save_watchlist(items):
+        return False
     # 同時清掉這檔的 alert state
     state = load_monitor_state()
     if "watchlist_alerts" in state and sid in state["watchlist_alerts"]:

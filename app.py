@@ -208,8 +208,17 @@ import pytz
 _tw_now = dt.datetime.now(pytz.timezone("Asia/Taipei"))
 _us_now = dt.datetime.now(pytz.timezone("America/New_York"))
 _weekday = ["週一","週二","週三","週四","週五","週六","週日"][_tw_now.weekday()]
-_tw_state = "✅ 開盤中" if (_tw_now.weekday() <= 4) and ((9 <= _tw_now.hour < 13) or (_tw_now.hour == 13 and _tw_now.minute <= 30)) else "🔴 休市"
-_us_state = "✅ 開盤中" if (_us_now.weekday() <= 4) and ((_us_now.hour == 9 and _us_now.minute >= 30) or (10 <= _us_now.hour < 16)) else "🔴 休市"
+def _is_holiday(mk: str, now) -> bool:
+    try:
+        from radar.core import holiday_check
+        return holiday_check.is_market_closed_today(mk, today=now.date())
+    except Exception as _he:
+        print(f"[app] holiday check failed: {_he}", flush=True)
+        return False
+
+
+_tw_state = "✅ 開盤中" if not _is_holiday("TW", _tw_now) and (_tw_now.weekday() <= 4) and ((9 <= _tw_now.hour < 13) or (_tw_now.hour == 13 and _tw_now.minute <= 30)) else "🔴 休市"
+_us_state = "✅ 開盤中" if not _is_holiday("US", _us_now) and (_us_now.weekday() <= 4) and ((_us_now.hour == 9 and _us_now.minute >= 30) or (10 <= _us_now.hour < 16)) else "🔴 休市"
 st.markdown(
     f"<div class='date-banner'>"
     f"📅 <b>{_tw_now.strftime('%Y-%m-%d')} {_weekday}</b>"
@@ -481,7 +490,8 @@ def parse_watchlist(s: str) -> list:
     if not s:
         return []
     parts = [p.strip() for p in re.split(r"[,\s]+", s) if p.strip()]
-    return [p for p in parts if p.isdigit() and 4 <= len(p) <= 6]
+    from radar.core.market_code import detect_market
+    return [p.upper() for p in parts if detect_market(p) == "TW"]
 
 
 watchlist = parse_watchlist(watchlist_raw)
@@ -1046,10 +1056,11 @@ with tab_wl:
                 if not lookup_ok:
                     pass  # 跳過 add_to_watchlist
                 else:
-                    # 防呆: 台股代號應該是 4-6 位數字
-                    if new_market == "TW" and not sid_to_save.isdigit():
+                    # 防呆: 台股代號應該是 4-6 位數字 (00981A / 00679B 這類 ETF 帶 1 個字母)
+                    from radar.core import market_code as _mcode
+                    if new_market == "TW" and _mcode.detect_market(sid_to_save) != "TW":
                         st.error(
-                            f"❌ 「{sid_to_save}」不像台股代號 (應為 4-6 位數字). "
+                            f"❌ 「{sid_to_save}」不像台股代號 (應為 4-6 位數字, ETF 可帶 1 個字母). "
                             f"請改輸入代號 (例: 1802 台玻 / 2330 台積電)"
                         )
                     else:
@@ -1064,7 +1075,7 @@ with tab_wl:
                             )
                             st.rerun()
                         else:
-                            st.error("新增失敗 (可能已達 15 檔上限)")
+                            st.error("新增失敗 (已達 15 檔上限, 或 Google Sheets 暫時連不上); 原本的清單沒有變動")
 
     with cWL2:
         st.markdown("**目前自選股清單 (上限 15 檔)**")
@@ -1313,8 +1324,10 @@ with tab_wl:
                         st.rerun()
                 with bcol2:
                     if st.button("刪除", key=f"del_{sid}"):
-                        watchlist_store.remove_from_watchlist(sid)
-                        st.rerun()
+                        if watchlist_store.remove_from_watchlist(sid):
+                            st.rerun()
+                        else:
+                            st.error("刪除失敗 (Google Sheets 暫時連不上), 請稍後再試")
 
     st.divider()
 
@@ -1531,7 +1544,7 @@ with tab_hold:
                     st.session_state.pop("h_results", None)
                     st.rerun()
                 else:
-                    st.error("加入失敗 (可能已達 15 檔上限)")
+                    st.error("加入失敗 (已達 15 檔上限, 或 Google Sheets 暫時連不上); 原本的持倉沒有變動")
 
     with cH2:
         st.markdown(f"**目前持倉 ({len(current_h)} / 15)**")
@@ -1559,9 +1572,11 @@ with tab_hold:
                     st.markdown(info_str, unsafe_allow_html=True)
                 with cR2:
                     if st.button("移除", key=f"hdel_{sid}"):
-                        holdings_store.remove_holding(sid)
-                        st.session_state.pop("h_results", None)
-                        st.rerun()
+                        if holdings_store.remove_holding(sid):
+                            st.session_state.pop("h_results", None)
+                            st.rerun()
+                        else:
+                            st.error("移除失敗 (Google Sheets 暫時連不上), 請稍後再試")
 
     st.divider()
     st.markdown("**立即執行分析**")
@@ -4001,7 +4016,8 @@ with tab_entry:
             low52 = _lvl_from_dist(snap.get("from_52w_low_pct"))
             # 停損: 跌破 MA20 3% (無 MA20 → 現價 -7%)
             stop_px = None
-            if ma20:
+            # 現價已在 MA20 停損線之下時那條線不能當停損 (會比現價高) → 改用現價 -7%
+            if ma20 and cur_px and ma20 * 0.97 < float(cur_px):
                 stop_px = round(ma20 * 0.97, 2)
             elif cur_px:
                 try:
@@ -4034,7 +4050,7 @@ with tab_entry:
             cL2.metric("停損參考", f"{stop_px:,.2f}" if stop_px else "—")
             cL3.metric("短期目標 (R:R 2:1)", f"{tgt1:,.2f}" if tgt1 else "—")
             cR1, cR2, cR3 = st.columns(3)
-            cR1.metric("支撐 (MA20)", f"{ma20:,.2f}" if ma20 else "—")
+            cR1.metric("阻力 (MA20)" if ma20 and cur_px and ma20 > float(cur_px) else "支撐 (MA20)", f"{ma20:,.2f}" if ma20 else "—")
             cR2.metric("阻力 (52w 高)", f"{high52:,.2f}" if high52 else "—")
             # Bug fix (2026-09): 標籤寫「52w 低」但主分支用的是 high52, 因為 high52 幾乎一定
             # 算得出來, 這一格永遠等於左邊的「阻力 (52w 高)」, low52 等於白算。

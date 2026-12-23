@@ -130,6 +130,28 @@ def _run_watchlist_triggers(tag: str) -> None:
 _INTRADAY_CLAIM_KEYS = ("systemic_crash_alerts", "intraday_reversal", "weak_open")
 
 
+def _push_stop_loss_breaches(tag: str) -> None:
+    """檢查所有持倉的停損, 跌破 / 接近就推一封 (每檔每天 1 次, 去重在 holdings_tracker)。"""
+    try:
+        from radar.alerts import holdings_tracker
+        from radar.notify import notifier
+        breaches = holdings_tracker.check_stop_loss_breaches()
+        if not breaches:
+            return
+        msg = notifier.fmt_stop_loss_alerts(breaches)
+        if not msg:
+            return
+        print(f"[stop_loss] {tag}: {len(breaches)} 檔跌破 / 接近停損", flush=True)
+        # check 在回傳前就蓋了 fired 章 → 送失敗要回滾, 否則當天不會再推
+        ok, info = notifier.send_message(msg)
+        print(f"[stop_loss] send ok={ok} info={info}", flush=True)
+        if not ok:
+            holdings_tracker.unmark_stop_loss_fired(breaches)
+            print("[stop_loss] 送出失敗 → 已回滾 fired 章, 下個 tick 可重試", flush=True)
+    except Exception as e:
+        print(f"[stop_loss] {tag} 檢查失敗 (non-fatal): {e}", flush=True)
+
+
 def _snapshot_state_keys(keys) -> dict:
     """送出前先記下這幾個 key 的原值 (不存在記為 None), 送失敗時用來回滾。"""
     import copy as _copy
@@ -1049,28 +1071,7 @@ def main() -> int:
                 traceback.print_exc()
 
         # 持倉停損預警 — 在主分析前先檢查, 跌破立刻另外推一封
-        try:
-            from radar.alerts import holdings_tracker
-            sl_breaches = holdings_tracker.check_stop_loss_breaches()
-            if sl_breaches:
-                sl_msg = notifier.fmt_stop_loss_alerts(sl_breaches)
-                if sl_msg:
-                    print(f"持倉停損警報: {len(sl_breaches)} 檔跌破", flush=True)
-                    # Bug fix: 原本整個丟掉 send_message 的回傳值, 而
-                    # check_stop_loss_breaches() 在回傳前就已寫入 fired_date (每檔每天
-                    # 1 次的去重欄位) → TG 送失敗時當天 tw_open / tw_mid 都不會再推這檔,
-                    # log 卻看起來像推成功了。改成接回傳值並在失敗時回滾。
-                    ok_sl, info_sl = notifier.send_message(sl_msg)
-                    print(f"[stop_loss] send ok={ok_sl} info={info_sl}", flush=True)
-                    if not ok_sl:
-                        try:
-                            holdings_tracker.unmark_stop_loss_fired(sl_breaches)
-                            print("[stop_loss] 送出失敗 → 已回滾 fired 章, 下個 tick 可重試",
-                                  flush=True)
-                        except Exception as _rb:
-                            print(f"[stop_loss] 回滾失敗 (non-fatal): {_rb}", flush=True)
-        except Exception as e:
-            print(f"停損檢查失敗 (non-fatal): {e}", flush=True)
+        _push_stop_loss_breaches(market)
 
         # 3 條件性: TW mid (11:00) 只在「相對昨收有明顯變化」才推, 避免每天固定發 1 封
         # MED-B2 fix: 改用「今日 vs 昨收 |pct| ≥ 0.5%」(門檻較寬), 比較直觀
@@ -1179,6 +1180,7 @@ def main() -> int:
         print("Running TW market close analysis (15:00)...")
         # 收盤後第一個能判斷台股 KD/MACD/均線交叉的時點 (monitor 最後一班 13:08 TPE 還在盤中)
         _run_watchlist_triggers("tw_close")
+        _push_stop_loss_breaches("tw_close")  # 13:05 之後才跌破的
         try:
             data = market_open_picks.get_tw_close_analysis()
         except Exception as e:
@@ -1501,6 +1503,7 @@ def main() -> int:
         print("Running US market close analysis (+2h, 18:00 EDT)...")
         # 美股收盤後判斷交叉 (EST 季 monitor 最後一班 20:15 UTC 還沒收盤, 交叉原本只在週末才被檢查)
         _run_watchlist_triggers("us_close")
+        _push_stop_loss_breaches("us_close")
         try:
             data = market_open_picks.get_us_close_analysis()
             if data.get("ai_text"):
@@ -1906,6 +1909,7 @@ def main() -> int:
 
 
         _run_watchlist_triggers("monitor")
+        _push_stop_loss_breaches("monitor")
 
     
         holdings_intraday_alerts = []

@@ -87,6 +87,31 @@ def _row_from_combined(row: dict, snapshot_date: str) -> dict:
     }
 
 
+def _dedupe(df: pd.DataFrame) -> pd.DataFrame:
+    """同一天同一檔只留最後一筆 (2026-12-23: 原本每按一次掃描就多記一次, 勝率被點擊次數加權)。"""
+    if df is None or df.empty or not {"snapshot_date", "stock_id"} <= set(df.columns):
+        return df
+    df = df.copy()
+    df["stock_id"] = df["stock_id"].astype(str).str.strip()
+    # Excel 另存會把 2026-12-23 改成 2026/12/23 → 統一格式再比
+    d = pd.to_datetime(df["snapshot_date"], errors="coerce", format="mixed").dt.strftime("%Y-%m-%d")
+    df["snapshot_date"] = d.fillna(df["snapshot_date"].astype(str))
+    return df.drop_duplicates(["snapshot_date", "stock_id"], keep="last").reset_index(drop=True)
+
+
+def _to_sheet_rows(df: pd.DataFrame) -> list:
+    return [["" if pd.isna(r[c]) else str(r[c]) for c in SNAPSHOT_COLUMNS] for _, r in df.iterrows()]
+
+
+def _read_local() -> pd.DataFrame:
+    if os.path.exists(LOCAL_CSV):
+        try:
+            return pd.read_csv(LOCAL_CSV, dtype={"stock_id": str})
+        except Exception as e:
+            print(f"[tracker] 本機追蹤檔讀取失敗: {e}", flush=True)
+    return pd.DataFrame(columns=SNAPSHOT_COLUMNS)
+
+
 def save_snapshot(combined_df: pd.DataFrame, snapshot_date: Optional[str] = None) -> dict:
     """把這次掃描結果存成 snapshot。回傳寫入結果。"""
     if combined_df is None or combined_df.empty:
@@ -101,29 +126,15 @@ def save_snapshot(combined_df: pd.DataFrame, snapshot_date: Optional[str] = None
     sheet = _get_gsheet_client()
     if sheet is not None:
         try:
-            existing = sheet.get_all_records(numericise_ignore=["all"])  # 保留前導零代號
-            if not existing:
-                # 寫表頭
+            if not sheet.get_all_records(numericise_ignore=["all"]):  # 空表 → 先寫表頭
                 sheet.append_row(SNAPSHOT_COLUMNS)
-            for _, r in new_df.iterrows():
-                sheet.append_row([str(r[c]) if r[c] is not None else "" for c in SNAPSHOT_COLUMNS])
+            sheet.append_rows(_to_sheet_rows(new_df))  # 一次寫完, 不會中途撞額度只存一半
             return {"ok": True, "backend": "Google Sheets", "rows": len(new_df)}
         except Exception as e:
-            # 失敗就退到 local
-            pass
+            print(f"[tracker] Google Sheets 寫入失敗, 改存本機: {e}", flush=True)
 
     # 2) Local CSV (Streamlit Cloud 會在 reboot 後消失，但 session 內可用)
-    if os.path.exists(LOCAL_CSV):
-        try:
-            # Bug fix: 沒帶 dtype 時 "0050" 會被讀成 50 (同 data_sources._load_stock_info_cache
-            # 已處理過的問題) → evaluate_history_performance 的 FinMind 查表落空 → return%
-            # 變 NaN 被 history_summary 靜默濾掉 (ETF 追蹤紀錄整批消失)。
-            old = pd.read_csv(LOCAL_CSV, dtype={"stock_id": str})
-            combined = pd.concat([old, new_df], ignore_index=True)
-        except Exception:
-            combined = new_df
-    else:
-        combined = new_df
+    combined = _dedupe(pd.concat([_read_local(), new_df], ignore_index=True))
     try:
         combined.to_csv(LOCAL_CSV, index=False)
         return {"ok": True, "backend": "Local CSV", "rows": len(new_df)}
@@ -132,22 +143,33 @@ def save_snapshot(combined_df: pd.DataFrame, snapshot_date: Optional[str] = None
 
 
 def load_history() -> pd.DataFrame:
-    """讀全部 snapshot 歷史。優先 Google Sheets。"""
+    """讀全部 snapshot 歷史: Google Sheets + 本機 (Sheets 寫失敗時存的), 同日同檔以 Sheets 為準。"""
+    local = _read_local()
     sheet = _get_gsheet_client()
     if sheet is not None:
         try:
             data = sheet.get_all_records(numericise_ignore=["all"])  # 保留前導零代號
             if data:
-                df = pd.DataFrame(data)
-                return df
-        except Exception:
-            pass
-    if os.path.exists(LOCAL_CSV):
-        try:
-            return pd.read_csv(LOCAL_CSV, dtype={"stock_id": str})
-        except Exception:
-            return pd.DataFrame(columns=SNAPSHOT_COLUMNS)
-    return pd.DataFrame(columns=SNAPSHOT_COLUMNS)
+                return _dedupe(pd.concat([local, pd.DataFrame(data)], ignore_index=True))
+        except Exception as e:
+            print(f"[tracker] Google Sheets 讀取失敗, 改用本機: {e}", flush=True)
+    return _dedupe(local)
+
+
+def _merge_import(df: pd.DataFrame) -> str:
+    """把匯入的資料併進現有歷史 (已有的不重複寫), 回傳 backend 名稱。"""
+    sheet = _get_gsheet_client()
+    if sheet is not None:
+        old = _dedupe(pd.DataFrame(sheet.get_all_records(numericise_ignore=["all"])))
+        have = set() if old.empty else set(zip(old["snapshot_date"], old["stock_id"]))
+        if old.empty:
+            sheet.append_row(SNAPSHOT_COLUMNS)
+        new = df[[k not in have for k in zip(df["snapshot_date"], df["stock_id"])]]
+        if not new.empty:
+            sheet.append_rows(_to_sheet_rows(new))
+        return "Google Sheets"
+    _dedupe(pd.concat([df, _read_local()], ignore_index=True)).to_csv(LOCAL_CSV, index=False, encoding="utf-8")
+    return "Local CSV"
 
 
 def import_history_from_csv(file_bytes: bytes) -> dict:
@@ -160,10 +182,12 @@ def import_history_from_csv(file_bytes: bytes) -> dict:
     last_err = None
     for enc in encodings_to_try:
         try:
-            df = pd.read_csv(io.BytesIO(file_bytes), encoding=enc)
-            # 內部統一寫 utf-8 (沒 BOM)
-            df.to_csv(LOCAL_CSV, index=False, encoding="utf-8")
-            return {"ok": True, "rows": len(df), "encoding_detected": enc}
+            df = pd.read_csv(io.BytesIO(file_bytes), encoding=enc, dtype={"stock_id": str})
+            if not {"snapshot_date", "stock_id"} <= set(df.columns):
+                return {"ok": False, "msg": "不是追蹤紀錄 CSV (缺 snapshot_date / stock_id 欄)"}
+            df = _dedupe(df.reindex(columns=SNAPSHOT_COLUMNS))
+            backend = _merge_import(df)
+            return {"ok": True, "rows": len(df), "encoding_detected": enc, "backend": backend}
         except UnicodeDecodeError as e:
             last_err = e
             continue

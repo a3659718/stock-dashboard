@@ -27,11 +27,9 @@ from radar.screeners import tw_screener as tw
 
 
 def is_us_symbol(stock_id: str) -> bool:
-    """判斷是否為美股代號 (含字母即視為美股, 純 4 位數字視為台股)."""
-    sid = stock_id.strip().upper()
-    if not sid:
-        return False
-    return any(c.isalpha() for c in sid)
+    """判斷是否為美股代號 (00981A / 00679B 這類帶字母的台股 ETF 是台股)."""
+    from radar.core import market_code
+    return market_code.detect_market(stock_id) == "US"
 
 
 def fetch_stock_full(stock_id: str) -> dict:
@@ -39,7 +37,7 @@ def fetch_stock_full(stock_id: str) -> dict:
     台股: FinMind 4 個 dataset (日線/法人/融資融券/股本)
     美股: yfinance 6 個月日線 + 公司資訊 (無法人/融資融券)
     """
-    sid = stock_id.strip().upper() if is_us_symbol(stock_id) else stock_id.strip()
+    sid = stock_id.strip().upper()
     if is_us_symbol(sid):
         return _fetch_us_full(sid)
     return _fetch_tw_full(sid)

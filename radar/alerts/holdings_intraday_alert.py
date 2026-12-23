@@ -9,7 +9,7 @@ holdings_intraday_alert.py
 觸發條件 (任一即推):
   1. 今日跌幅 ≤ -3% (大跌, 必警示)
   2. 從今日高點回吐 ≥ 5% (急轉直下)
-  3. 跌破用戶設的 stop_price (跟 holdings_tracker 共用)
+  (跌破停損一律由 holdings_tracker.check_stop_loss_breaches 推, 2026-12-23 起這裡不判, 避免推兩封)
 
 Throttle:
   - per-stock per-day cap: 1 則 (避免同檔反覆推)
@@ -149,9 +149,6 @@ def _eval_holding_intraday(h: Dict) -> Optional[Dict]:
         if drawdown_from_high <= HI_DRAWDOWN_FROM_HIGH:
             triggers.append(f"從高點回吐 {drawdown_from_high:.2f}%")
             kinds.append("drawdown")
-        if stop_price and current <= float(stop_price):
-            triggers.append(f"跌破停損 {stop_price}")
-            kinds.append("stop")
 
         if not triggers:
             return None
@@ -227,14 +224,13 @@ def check_holdings_intraday_risk() -> List[Dict]:
             "last_batch_at": None,
         })
 
-    # 全域 cooldown — 冷卻中仍要評估, 因為「跌破停損」不受冷卻限制 (2026-12-21)
-    in_cooldown = False
+    # 全域 cooldown
     last_batch = hi_state.get("last_batch_at")
     if last_batch:
         try:
             ts = dt.datetime.fromisoformat(last_batch)
             if (now_utc - ts).total_seconds() < HI_COOLDOWN_MIN * 60:
-                in_cooldown = True
+                return []
         except Exception:
             pass
 
@@ -251,8 +247,7 @@ def check_holdings_intraday_risk() -> List[Dict]:
         return []
 
     # 過濾已推過的 — Bug fix (2026-12-21): 原本 per-stock 每日 1 則不分種類, 早上推過
-    # 「今日大跌」後, 下午跌破用戶停損價就被吞掉。改成每檔「每種觸發」每日 1 則;
-    # 舊格式 (只有 stock_id) 視為 drop/drawdown 已推, 但不擋 stop。
+    # 「今日大跌」後, 下午從高點急殺就被吞掉。改成每檔「每種觸發」每日 1 則。
     stocks_alerted = set(hi_state.get("stocks_alerted") or [])
     fresh = []
     for a in alerts:
@@ -261,10 +256,6 @@ def check_holdings_intraday_risk() -> List[Dict]:
         keep = []
         for i, k in enumerate(kinds):
             if _kind_key(a["stock_id"], k) in stocks_alerted:
-                continue
-            if k != "stop" and a["stock_id"] in stocks_alerted:
-                continue  # 舊格式紀錄
-            if in_cooldown and k != "stop":
                 continue
             keep.append(i)
         if not keep:

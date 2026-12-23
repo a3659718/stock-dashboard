@@ -158,7 +158,7 @@ def _result() -> None:
         try:
             from radar.core import watchlist_store
             ok = watchlist_store.add_to_watchlist(sid, name=name, market=market)
-            st.toast(f"✅ {sid} 已加入自選" if ok else f"⚠️ {sid} 已在自選或自選已滿")
+            st.toast(f"✅ {sid} 已加入自選" if ok else f"⚠️ {sid} 加入失敗 (自選已滿, 或 Google Sheets 暫時連不上)")
             _watchlist.clear()
         except Exception as e:
             st.toast(f"⚠️ 加自選失敗: {e}")

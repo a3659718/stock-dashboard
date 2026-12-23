@@ -63,63 +63,94 @@ HOT_THEME_KEYWORDS = {
 }
 
 
-def _safe_finmind_data(dataset: str, days: int = 7) -> Optional[List[Dict]]:
+_TWSE_PUBLIC_FORM = "https://www.twse.com.tw/rwd/zh/announcement/publicForm?response=json"
+
+
+def _roc_date(v) -> Optional[dt.date]:
+    """'115/12/29' → 2026-12-29。"""
     try:
-        import os
-        token = os.getenv("FINMIND_TOKEN") or ""
-        if not token:
-            try:
-                import streamlit as st
-                token = st.secrets.get("FINMIND_TOKEN", "")  # type: ignore
-            except Exception:
-                pass
-        if not token:
-            return None
-        import requests
-        today = clock.tpe_today()  # 台股 IPO (FinMind) 用台北日期 (#16)
-        end = (today + dt.timedelta(days=days)).strftime("%Y-%m-%d")
-        start = (today - dt.timedelta(days=days)).strftime("%Y-%m-%d")
-        url = "https://api.finmindtrade.com/api/v4/data"
-        params = {
-            "dataset": dataset,
-            "start_date": start,
-            "end_date": end,
-            "token": token,
-        }
-        r = requests.get(url, params=params, timeout=10)
-        if r.status_code != 200:
-            return None
-        js = r.json()
-        if js.get("status") != 200:
-            return None
-        return js.get("data") or []
-    except Exception as e:
-        print(f"[ipo] finmind {dataset} fail: {e}", flush=True)
+        y, m, d = str(v).strip().split("/")
+        return dt.date(int(y) + 1911, int(m), int(d))
+    except (ValueError, TypeError):
         return None
 
 
-def check_today_listing() -> List[Dict]:
-    """抓今天上市的新股."""
-    rows = _safe_finmind_data("TaiwanIPONewStock", days=3) \
-            or _safe_finmind_data("TaiwanStockNewStock", days=3)
-    if not rows:
-        return []
-    today = clock.tpe_today()
-    today_str = today.strftime("%Y-%m-%d")
-    out = []
-    for r in rows:
-        list_date = r.get("listing_date") or r.get("list_date") or ""
-        if str(list_date)[:10] != today_str:
+def _to_price(v) -> float:
+    """'188.55' / '1,200' / '10.00' → float; '---' / 空 / None → 0。"""
+    try:
+        return float(str(v).replace(",", "").replace("$", "").strip())
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _parse_public_form(js: Dict) -> List[Dict]:
+    """證交所「公開申購公告」→ 初上市 / 初上櫃清單。
+
+    同一檔可能有多列 (改期重新申購), 新的在前 → 每檔只留第一列; 已取消的整檔不列。
+    """
+    fields = [str(f).strip() for f in (js.get("fields") or [])]
+
+    def _col(prefix: str) -> int:
+        return next(i for i, f in enumerate(fields) if f.startswith(prefix))
+
+    c_name, c_id, c_mkt = _col("證券名稱"), _col("證券代號"), _col("發行市場")
+    c_price, c_real, c_list = _col("承銷價"), _col("實際承銷價"), _col("撥券日期")
+    c_cancel = _col("取消公開抽籤")
+    out, seen = [], set()
+    for r in js.get("data") or []:
+        mkt = str(r[c_mkt])
+        if "初上市" not in mkt and "初上櫃" not in mkt:
+            continue  # 增資 / 公債
+        sid = str(r[c_id]).strip()
+        if sid in seen:
+            continue
+        seen.add(sid)
+        d = _roc_date(r[c_list])
+        if d is None or str(r[c_cancel]).strip():
             continue
         out.append({
-            "stock_id": str(r.get("stock_id") or r.get("stock_no", "")),
-            "stock_name": r.get("stock_name", ""),
-            "industry": r.get("industry_category") or r.get("industry", ""),
-            "offer_price": float(r.get("offer_price", 0) or 0),
-            "list_date": str(list_date)[:10],
-            "business_description": r.get("business_description") or r.get("description", ""),
+            "stock_id": sid, "stock_name": str(r[c_name]).strip(),
+            "board": "上櫃" if "上櫃" in mkt else "上市",
+            "offer_price": _to_price(r[c_real]) or _to_price(r[c_price]),
+            "list_date": d.isoformat(),
         })
     return out
+
+
+def _tw_new_listings() -> List[Dict]:
+    """台股新股 (初上市 + 初上櫃)。
+
+    Bug fix (2026-12-23): 原本用 FinMind 的 TaiwanIPONewStock / TaiwanStockNewStock, 這兩個
+    資料集不存在 (API 回 422) → 台股新股推播從來沒送出過。改用證交所公開申購公告 (含上櫃)。
+    """
+    try:
+        import requests
+        r = requests.get(_TWSE_PUBLIC_FORM, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code != 200:
+            print(f"[ipo] TWSE publicForm status {r.status_code}", flush=True)
+            return []
+        rows = _parse_public_form(r.json())
+    except Exception as e:
+        print(f"[ipo] TWSE publicForm fail: {type(e).__name__}: {e}", flush=True)
+        return []
+    ind = {}
+    try:
+        from radar.data import data_sources as ds
+        info = ds.get_taiwan_stock_info()
+        if info is not None and not info.empty and "industry_category" in info.columns:
+            ind = dict(zip(info["stock_id"].astype(str), info["industry_category"].astype(str)))
+    except Exception as e:
+        print(f"[ipo] 產業別查詢失敗 (non-fatal): {e}", flush=True)
+    for x in rows:
+        x["industry"] = ind.get(x["stock_id"]) or x["board"]
+        x["business_description"] = ""
+    return rows
+
+
+def check_today_listing() -> List[Dict]:
+    """抓今天上市 / 上櫃的新股."""
+    today_str = clock.tpe_today().isoformat()
+    return [x for x in _tw_new_listings() if x["list_date"] == today_str]
 
 
 def check_us_ipos_next_week() -> List[Dict]:
@@ -156,18 +187,9 @@ def check_us_ipos_next_week() -> List[Dict]:
                 # Finnhub fields: symbol, name, date, exchange, numberOfShares,
                 #                  totalSharesValue, price (range), status
                 price_range = ipo_row.get("price", "")
-                # price 可能是 "10-12" string 或 number
-                if isinstance(price_range, str) and "-" in price_range:
-                    parts = price_range.split("-")
-                    try:
-                        offer_low = float(parts[0].strip())
-                        offer_high = float(parts[1].strip())
-                    except ValueError:
-                        offer_low = offer_high = 0
-                elif isinstance(price_range, (int, float)):
-                    offer_low = offer_high = float(price_range)
-                else:
-                    offer_low = offer_high = 0
+                # price 可能是 "10.00-12.00" 區間、單一字串 "10.00"、數字, 或還沒公布 (空 / None)
+                _pp = [_to_price(x) for x in str(price_range if price_range is not None else "").split("-")]
+                offer_low, offer_high = _pp[0], _pp[-1]
 
                 out.append({
                     "stock_id": ipo_row.get("symbol", ""),
@@ -251,7 +273,7 @@ def build_us_ipo_preview_msg() -> str:
             low = s.get("offer_price_low", 0)
             high = s.get("offer_price_high", 0)
             shares = s.get("shares", 0) or 0
-            price_str = f"${low}-{high}" if low != high else f"${low}"
+            price_str = "未定價" if not (low or high) else (f"${low}-{high}" if low != high else f"${low}")
             shares_m = f"{shares/1e6:.1f}M" if shares >= 1e6 else f"{shares/1e3:.0f}k"
             worth = analysis.get("worth_buying", "maybe")
             worth_emoji = {"yes": "✅", "maybe": "🟡"}.get(worth, "🟡")
@@ -277,10 +299,6 @@ def build_us_ipo_preview_msg() -> str:
 
 def check_next_week_listings() -> List[Dict]:
     """抓下週 (週一到週日) 要上市的新股. 用於週五晚預告."""
-    rows = _safe_finmind_data("TaiwanIPONewStock", days=14) \
-            or _safe_finmind_data("TaiwanStockNewStock", days=14)
-    if not rows:
-        return []
     today = clock.tpe_today()
     # 計算下週一 & 下週日
     # weekday: Mon=0, Sun=6. 今天若週五 (4), next_monday = today + (7-4) = today+3
@@ -290,23 +308,8 @@ def check_next_week_listings() -> List[Dict]:
     next_monday = today + dt.timedelta(days=days_to_next_monday)
     next_sunday = next_monday + dt.timedelta(days=6)
 
-    out = []
-    for r in rows:
-        list_date = r.get("listing_date") or r.get("list_date") or ""
-        try:
-            ld = dt.datetime.strptime(str(list_date)[:10], "%Y-%m-%d").date()
-            if not (next_monday <= ld <= next_sunday):
-                continue
-        except Exception:
-            continue
-        out.append({
-            "stock_id": str(r.get("stock_id") or r.get("stock_no", "")),
-            "stock_name": r.get("stock_name", ""),
-            "industry": r.get("industry_category") or r.get("industry", ""),
-            "offer_price": float(r.get("offer_price", 0) or 0),
-            "list_date": str(list_date)[:10],
-            "business_description": r.get("business_description") or r.get("description", ""),
-        })
+    out = [x for x in _tw_new_listings()
+           if next_monday.isoformat() <= x["list_date"] <= next_sunday.isoformat()]
     # 按上市日排序
     out.sort(key=lambda x: x["list_date"])
     return out
@@ -370,7 +373,7 @@ def _ipo_brief(ipo: Dict) -> str:
     desc = ipo.get("business_description", "") or "(未提供)"
     industry_pe = _estimate_industry_pe(industry) or 18
     themes = _classify_theme(desc, name, industry)
-    return (f"代號: {sid}\n股名: {name}\n產業: {industry}\n承銷價: {offer:.2f}\n業務: {desc[:300]}\n"
+    return (f"代號: {sid}\n股名: {name}\n產業: {industry}\n承銷價: {f"{offer:.2f}" if offer else "未公布"}\n業務: {desc[:300]}\n"
             f"同業平均 PE: {industry_pe}\n題材: {' / '.join(themes) if themes else '無明顯'}")
 
 
@@ -463,7 +466,7 @@ def _gemini_analyze_ipo(ipo: Dict) -> Dict:
                 prompt = (
                     "你是新股分析師. 評估這檔 IPO 值不值得買, 給 JSON (繁中, 不要其他字):\n\n"
                     f"代號: {sid}\n股名: {name}\n產業: {industry}\n"
-                    f"承銷價: {offer:.2f} 元\n業務: {desc[:300]}\n"
+                    f"承銷價: {f'{offer:.2f} 元' if offer else '未公布'}\n業務: {desc[:300]}\n"
                     f"同業平均 PE: {industry_pe}\n題材: {' / '.join(themes) if themes else '無明顯'}\n\n"
                     "JSON 格式:\n"
                     "{\n"

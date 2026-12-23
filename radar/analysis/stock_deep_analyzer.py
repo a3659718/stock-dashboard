@@ -534,28 +534,35 @@ def fetch_fundamental_metrics(stock_id: str) -> Dict:
       }
     """
     today = (dt.datetime.utcnow() + dt.timedelta(hours=8)).date()  # TPE 修正
-    start = (today - dt.timedelta(days=365)).strftime("%Y-%m-%d")
     end = today.strftime("%Y-%m-%d")
 
     out = {"summary": ""}
 
     # 1) 月營收 (TaiwanStockMonthRevenue)
     try:
+        # 近 6 個月 + 各自的去年同月 → 至少 18 個月
+        _start_rev = (today - dt.timedelta(days=600)).strftime("%Y-%m-%d")
         df = ds._finmind_get("TaiwanStockMonthRevenue",
-                              data_id=stock_id, start_date=start, end_date=end)
+                              data_id=stock_id, start_date=_start_rev, end_date=end)
         if df is not None and not df.empty:
             df = df.copy()
             df["date"] = pd.to_datetime(df["date"])
             df = df.sort_values("date")
-            # FinMind 欄位: revenue (萬元), revenue_month, revenue_year, last_year_revenue
+            # FinMind 欄位: date (公布月 1 日), revenue (元), revenue_month, revenue_year。
+            # Bug fix (2026-12-23): 原本讀 last_year_revenue, 但 FinMind 沒有這個欄位 → YoY 永遠 None。
+            # 改用同一份資料裡的去年同月; 月份標籤也改用營收所屬月 (date 是公布月, 晚一個月)。
+            df["_ym"] = list(zip(df["revenue_year"].astype(int), df["revenue_month"].astype(int)))
+            df = df.drop_duplicates("_ym", keep="last")
+            rev_by_ym = {k: float(v or 0) for k, v in zip(df["_ym"], df["revenue"])}
             recent = df.tail(6).copy()
             monthly = []
             for _, r in recent.iterrows():
                 rev = float(r.get("revenue", 0) or 0)
-                last_yr_rev = float(r.get("last_year_revenue", 0) or 0)
+                _y, _m = r["_ym"]
+                last_yr_rev = rev_by_ym.get((_y - 1, _m), 0.0)
                 yoy_pct = ((rev / last_yr_rev - 1) * 100) if last_yr_rev > 0 else None
                 monthly.append({
-                    "date": r["date"].strftime("%Y-%m"),
+                    "date": f"{_y}-{_m:02d}",
                     "revenue": int(rev),
                     "yoy_pct": round(yoy_pct, 2) if yoy_pct is not None else None,
                 })
@@ -576,9 +583,9 @@ def fetch_fundamental_metrics(stock_id: str) -> Dict:
                     earlier_avg = sum(yoys[:-3]) / max(1, len(yoys) - 3)
                     diff = recent_avg - earlier_avg
                     if diff > 5:
-                        out["revenue_trend"] = "加速 (近 3 月 YoY +%.1f%% vs 前 3 月 +%.1f%%)" % (recent_avg, earlier_avg)
+                        out["revenue_trend"] = "加速 (近 3 月 YoY %+.1f%% vs 前 3 月 %+.1f%%)" % (recent_avg, earlier_avg)
                     elif diff < -5:
-                        out["revenue_trend"] = "減速 (近 3 月 YoY +%.1f%% vs 前 3 月 +%.1f%%)" % (recent_avg, earlier_avg)
+                        out["revenue_trend"] = "減速 (近 3 月 YoY %+.1f%% vs 前 3 月 %+.1f%%)" % (recent_avg, earlier_avg)
                     else:
                         out["revenue_trend"] = "平穩"
     except Exception as e:

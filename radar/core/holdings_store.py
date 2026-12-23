@@ -69,57 +69,54 @@ def _normalize(d: Dict) -> Dict:
 # ---------------------------------------------------------------------------
 # CRUD
 # ---------------------------------------------------------------------------
-def load_holdings() -> List[Dict]:
-    sheet = _get_sheet()
-    if sheet is not None:
-        try:
-            data = sheet.get_all_records(numericise_ignore=["all"])  # 保留 0050 這類前導零代號
-            if data:
-                return [_normalize(d) for d in data][:MAX_HOLDINGS]
-        except Exception:
-            pass
+def _load_local() -> List[Dict]:
     if HOLDINGS_FILE.exists():
         try:
             data = json.loads(HOLDINGS_FILE.read_text(encoding="utf-8"))
             return [_normalize(d) for d in data][:MAX_HOLDINGS]
-        except Exception:
-            return []
+        except Exception as e:
+            print(f"[holdings_store] 本機持倉讀取失敗: {e}", flush=True)
     return []
+
+
+def _load(attempts: int, strict: bool) -> Optional[List[Dict]]:
+    from radar.core import watchlist_store
+    status, data = watchlist_store.read_sheet_records(_get_sheet, "holdings", attempts=attempts)
+    if status == "error" and strict:
+        return None  # 讀不到雲端 → 編輯必須放棄, 否則會用空清單蓋掉整張表
+    if data:
+        return [_normalize(d) for d in data][:MAX_HOLDINGS]
+    return _load_local()
+
+
+def load_holdings() -> List[Dict]:
+    return _load(attempts=2, strict=False) or []
 
 
 def save_holdings(items: List[Dict]) -> bool:
     items = items[:MAX_HOLDINGS]
     items = [_normalize(d) for d in items]
+    from radar.core import watchlist_store
+    # Bug fix: 原本 cols 只有 A:F, 而 _normalize() 刻意保留的 market / stop_price
+    # (holdings_intraday_alert.py 真的拿 stop_price 當停損判斷) 不在裡面 →
+    # _write_sheet_grid 只覆寫 A1:F16, G 欄原地不動。一旦 remove_holding() 刪掉
+    # 中間一檔, A:F 整體上移一列而手動加在 G 欄的 stop_price 不動 → 每檔的停損價
+    # 都掛到「別人」身上, 推出錯誤的「跌破停損 xxx」或該跌破時不推。
+    # stop_price 放在第 7 欄 (G) —— 跟手動加欄最可能的位置一致, 值會從讀進來的
+    # 紀錄原樣寫回, 不會掉。market 放第 8 欄 (H)。
+    cols = ["stock_id", "name", "entry_price", "shares", "note", "added_date",
+            "stop_price", "market"]
+    # 先寫 Sheets, 失敗回 False 且不動本機檔 (否則畫面說「已加入」, 重新整理又不見)
+    if not watchlist_store.write_sheet_records(_get_sheet, "holdings", cols, items, MAX_HOLDINGS):
+        return False
     try:
-        # Bug fix: 改用 atomic 寫入 (寫 tmp 再 os.replace), 避免併發 cron/Streamlit 讀到半寫的壞檔.
-        from radar.core import watchlist_store
         watchlist_store._atomic_write_text(
             HOLDINGS_FILE,
             json.dumps(items, ensure_ascii=False, indent=2),
         )
-    except Exception:
-        pass
-    sheet = _get_sheet()
-    if sheet is not None:
-        try:
-            # Bug fix (race condition): 原本 clear() 後逐列 append_row(), 中間有空窗,
-            # 併發 reader 會讀到清空後、尚未寫完的表, 把持倉當成空清單; 中途失敗也會
-            # 永久留下不完整資料。改用跟 watchlist_store 一致的單次 update() 整格覆寫,
-            # 不 clear(), 詳見 watchlist_store._write_sheet_grid 註解。
-            from radar.core import watchlist_store
-            # Bug fix: 原本 cols 只有 A:F, 而 _normalize() 刻意保留的 market / stop_price
-            # (holdings_intraday_alert.py 真的拿 stop_price 當停損判斷) 不在裡面 →
-            # _write_sheet_grid 只覆寫 A1:F16, G 欄原地不動。一旦 remove_holding() 刪掉
-            # 中間一檔, A:F 整體上移一列而手動加在 G 欄的 stop_price 不動 → 每檔的停損價
-            # 都掛到「別人」身上, 推出錯誤的「跌破停損 xxx」或該跌破時不推。
-            # stop_price 放在第 7 欄 (G) —— 跟手動加欄最可能的位置一致, 值會從讀進來的
-            # 紀錄原樣寫回, 不會掉。market 放第 8 欄 (H)。
-            cols = ["stock_id", "name", "entry_price", "shares", "note", "added_date",
-                    "stop_price", "market"]
-            watchlist_store._write_sheet_grid(sheet, cols, items, MAX_HOLDINGS)
-            return True
-        except Exception:
-            pass
+    except Exception as e:
+        print(f"[holdings_store] 本機寫入失敗: {e}", flush=True)
+        return watchlist_store.sheets_configured()
     return True
 
 
@@ -134,7 +131,9 @@ def add_holding(stock_id: str, name: str = "", entry_price: Optional[float] = No
       (唯一途徑是手動在 Google Sheet 加一欄, 而那會因為 A:F 覆寫而錯行), 現在補上。
     market: 不給就由 _normalize() 依代號自動判 (純數字 → TW, 其餘 → US)。
     """
-    items = load_holdings()
+    items = _load(attempts=3, strict=True)
+    if items is None:
+        return False
     sid = str(stock_id).strip().upper()
     if not sid:
         return False
@@ -174,6 +173,19 @@ def add_holding(stock_id: str, name: str = "", entry_price: Optional[float] = No
 
 def remove_holding(stock_id: str) -> bool:
     sid = str(stock_id).strip().upper()
-    items = load_holdings()
+    items = _load(attempts=3, strict=True)
+    if items is None:
+        return False
     items = [x for x in items if x.get("stock_id") != sid]
-    return save_holdings(items)
+    if not save_holdings(items):
+        return False
+    # 停損也一起清掉, 否則之後再買回會沿用上一次的停損價, 馬上誤報跌破 (2026-12-23)
+    try:
+        from radar.core import watchlist_store
+        state = watchlist_store.load_monitor_state()
+        sl = (state.get("holdings_tracker") or {}).get("stop_loss") or {}
+        if sl.pop(sid, None) is not None:
+            watchlist_store.save_monitor_state(state)
+    except Exception as e:
+        print(f"[holdings_store] 清除 {sid} 停損失敗 (non-fatal): {e}", flush=True)
+    return True

@@ -158,8 +158,8 @@ def evaluate_pending_predictions() -> int:
         if (today - pred_date).days < 1:
             continue
         for sid, p in day_preds.items():
-            if p.get("validated"):
-                continue
+            if p.get("validated") or (today - pred_date).days > 25:
+                continue  # 太舊: 1 個月的日線已經涵蓋不到隔天, 會拿到好幾週後的收盤
             cur_when_pred = p.get("current_when_predicted")
             if not cur_when_pred:
                 continue
@@ -267,8 +267,9 @@ def _ratchet_stop(existing: Dict, suggested: float) -> Optional[float]:
     規則:
       - 用戶手動設的 (source == "tg_button") → 不覆蓋
       - 其餘只能上調不能下調 (trailing stop)
-      - 例外: 舊停損已經被跌破且推過警報 (fired_date ≥ set_date) → 用戶已知情, 允許重設,
-        否則之後每天都會重推同一個跌破警報
+      - 例外: 「現在這個停損價」已經被跌破且推過警報 (fired_stop == 停損價) → 用戶已知情,
+        允許重設一次, 否則之後每天都會重推同一個跌破警報。
+        2026-12-23: 原本比 fired_date ≥ set_date, 重設當天兩者相等 → 隔天又能再下移一次。
     """
     if not isinstance(existing, dict) or not existing:
         return suggested
@@ -277,10 +278,19 @@ def _ratchet_stop(existing: Dict, suggested: float) -> Optional[float]:
     old = _f(existing.get("stop_loss"))
     if old <= 0:
         return suggested
-    fired = str(existing.get("fired_date") or "")
-    if fired and fired >= str(existing.get("set_date") or ""):
+    if _current_stop_fired(existing):
         return suggested
     return max(old, suggested)
+
+
+def _current_stop_fired(info: Dict) -> bool:
+    """目前這個停損價是不是已經推過跌破警報。"""
+    if not info.get("fired_date"):
+        return False
+    if "fired_stop" in info:
+        return abs(_f(info.get("fired_stop")) - _f(info.get("stop_loss"))) < 1e-6
+    # 2026-12-23 以前的紀錄沒有 fired_stop
+    return str(info["fired_date"]) >= str(info.get("set_date") or "")
 
 
 def update_stop_loss_state(holdings_results: List[Dict]) -> int:
@@ -315,6 +325,8 @@ def update_stop_loss_state(holdings_results: List[Dict]) -> int:
                             if new_sl == _f(existing.get("stop_loss")) else today_str,
                 # 保留 fired 紀錄, 避免 Gemini 重設停損後同日再推一次
                 "fired_date": existing.get("fired_date", ""),
+                "fired_stop": _f(existing.get("fired_stop")) or
+                              (_f(existing.get("stop_loss")) if _current_stop_fired(existing) else 0.0),
                 "near_stop_fired_date": existing.get("near_stop_fired_date", ""),
                 "suggested": sl,  # 當天建議值 (診斷用)
             }
@@ -328,9 +340,35 @@ def update_stop_loss_state(holdings_results: List[Dict]) -> int:
 # ---------------------------------------------------------------------------
 # 5) 檢查停損是否跌破
 # ---------------------------------------------------------------------------
+def _last_price_today(sid: str, market: str) -> Optional[float]:
+    """該市場「今天」的最新價; 今天沒有 K 棒 (休市 / 還沒開盤 / 資料過期) 回 None."""
+    import pandas as pd
+    for interval in ("5m", "1d"):
+        for suffix in ([".TW", ".TWO"] if market == "TW" else [""]):
+            df = ds.fetch_yf_history(f"{sid}{suffix}", period="2d", interval=interval)
+            if df is None or df.empty:
+                continue
+            try:
+                col = next((c for c in ("Datetime", "Date") if c in df.columns), None)
+                if col:
+                    df = df.set_index(pd.DatetimeIndex(pd.to_datetime(df[col])))
+                if not clock.last_bar_is_today(df, market):
+                    continue
+                cur = float(df["Close"].astype(float).iloc[-1])
+                if cur == cur and cur > 0:
+                    return cur
+            except Exception as e:
+                print(f"[holdings_tracker] {sid}{suffix} {interval} 現價解析失敗: {e}", flush=True)
+    return None
+
+
 def check_stop_loss_breaches() -> List[Dict]:
     """掃所有持倉, 抓即時價, 跌破停損就回傳 alert.
-    一天最多 1 次 per 股票 (用 fired_date 去重).
+    一天最多 1 次 per 股票 (用 fired_date 去重, 日期 = 該市場的當地日期).
+
+    2026-12-23: 台股開盤 / 中盤 / 收盤、美股收盤、以及盤中每 30 分的 monitor 都會呼叫 (原本只有
+    09:32 / 11:02 兩次 → 11 點後跌破、美股晚上跌破都不會當天提醒)。所有停損 (網頁 stop_price /
+    TG 設停損 / 每日建議) 都只由這裡推, holdings_intraday_alert 不再判停損, 避免同一次跌破推兩封。
 
     回傳 alert dict 多帶 "alert_type":
       - "breach" — 已跌破停損
@@ -347,23 +385,34 @@ def check_stop_loss_breaches() -> List[Dict]:
     state = watchlist_store.load_monitor_state()
     tracker = state.setdefault("holdings_tracker", {})
     sl_state = tracker.setdefault("stop_loss", {})
-    today_str = clock.tpe_today_str()
 
     alerts: List[Dict] = []
     for h in holdings:
         sid = str(h.get("stock_id", ""))
         if not sid:
             continue
+        _mk = str(h.get("market") or _mcode.detect_market(sid)).upper()
+        # 美股盤中會跨過台北午夜, 用台北日期去重會同一場推兩次 → 用該市場當地日期
+        today_str = clock.market_today(_mk).isoformat()
         sl_info = sl_state.get(sid) or sl_state.get(sid.upper())
+        # 賣掉再買回: 每日建議的停損比這次買進還早 → 是上一次持有留下的, 丟掉
+        if (isinstance(sl_info, dict) and sl_info.get("source") != "tg_button"
+                and sl_info.get("set_date") and h.get("added_date")
+                and str(sl_info["set_date"]) < str(h["added_date"])[:10]):
+            sl_state.pop(sid, None)
+            sl_state.pop(sid.upper(), None)
+            sl_info = None
         # Bug fix (2026-12-21): 原本只看 Gemini / TG 寫進 state 的停損, 完全不讀持倉自己的
         # stop_price (網頁「持倉」設定的停損) → 用戶設了停損卻只有 intraday 模組偶爾會提。
-        # 優先序: 持倉 stop_price > state 裡的停損。
+        # 優先序: 持倉 stop_price > state 裡的停損; TG「設停損」也是用戶設的 → 兩者取較高 (先觸發) 的。
         user_stop = _f(h.get("stop_price"))
         if user_stop > 0:
             if not isinstance(sl_info, dict):
                 sl_info = {"name": h.get("name", ""), "set_date": ""}
                 sl_state[sid] = sl_info
             stop_loss = user_stop
+            if sl_info.get("source") == "tg_button":
+                stop_loss = max(user_stop, _f(sl_info.get("stop_loss")))
         elif not sl_info or not _f(sl_info.get("stop_loss")):
             continue  # 還沒設過停損 (Gemini 沒跑過)
         else:
@@ -372,31 +421,8 @@ def check_stop_loss_breaches() -> List[Dict]:
         fired_breach = sl_info.get("fired_date") == today_str
         fired_near = sl_info.get("near_stop_fired_date") == today_str
 
-        # 抓即時價 (5m 線最後一根, fallback daily)
-        # Bug fix (2026-09-07): 原本只試 ".TW" / ".TWO", 美股持倉一定抓不到 ->
-        # cur is None -> continue -> 美股跌破停損永遠不會發警報, 而且完全沒有 log,
-        # 外觀跟「今天沒人跌破停損」一模一樣。同一份 holdings 在 holdings_intraday_alert /
-        # portfolio_risk / chip_anomaly_alert 都有 market == "US" 分支, 只有這支漏掉。
-        _mk = str(h.get("market") or _mcode.detect_market(sid)).upper()
-        _suffixes = [".TW", ".TWO"] if _mk == "TW" else [""]
-        cur = None
-        for suffix in _suffixes:
-            df = ds.fetch_yf_history(f"{sid}{suffix}", period="2d", interval="5m")
-            if df is not None and not df.empty:
-                try:
-                    cur = float(df["Close"].astype(float).iloc[-1])
-                    break
-                except Exception:
-                    continue
-        if cur is None:
-            for suffix in _suffixes:
-                df = ds.fetch_yf_history(f"{sid}{suffix}", period="2d", interval="1d")
-                if df is not None and not df.empty:
-                    try:
-                        cur = float(df["Close"].astype(float).iloc[-1])
-                        break
-                    except Exception:
-                        continue
+        # 即時價 (5m 線最後一根, fallback daily), 只認該市場今天的 K 棒
+        cur = _last_price_today(sid, _mk)
         if cur is None:
             continue
 
@@ -414,6 +440,7 @@ def check_stop_loss_breaches() -> List[Dict]:
                 "alert_type": "breach",
             })
             sl_info["fired_date"] = today_str
+            sl_info["fired_stop"] = stop_loss
         else:
             # 預警: 距停損 ≤ 2% (還沒破, 但很接近)
             distance_pct = (cur / stop_loss - 1) * 100 if stop_loss > 0 else 999
@@ -432,7 +459,8 @@ def check_stop_loss_breaches() -> List[Dict]:
 
     tracker["stop_loss"] = sl_state
     state["holdings_tracker"] = tracker
-    watchlist_store.save_monitor_state(state)
+    # 有警報 → claim 立刻寫出去 (monitor 是批次存檔, 否則並行的 run 會再推一次)
+    watchlist_store.save_monitor_state(state, immediate=bool(alerts))
     return alerts
 
 
@@ -458,6 +486,7 @@ def unmark_stop_loss_fired(alerts: List[Dict]) -> None:
                 continue
             if a.get("alert_type") == "breach":
                 info["fired_date"] = ""
+                info["fired_stop"] = 0.0
             else:
                 info["near_stop_fired_date"] = ""
             sl_state[sid] = info

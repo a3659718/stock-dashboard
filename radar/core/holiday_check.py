@@ -230,7 +230,9 @@ def set_manual_closed(market: str, date_str: str, closed: bool = True) -> List[s
     m = market.upper()
     today = _today_for_market(m).strftime("%Y-%m-%d")
     days = {str(d) for d in (ov.get(m) or []) if str(d) >= today}
-    if closed:
+    if date_str == "all" and not closed:
+        days = set()
+    elif closed:
         days.add(date_str)
     else:
         days.discard(date_str)

@@ -183,7 +183,7 @@ def _handle_wl(market: str, sid: str):
         ok = watchlist_store.add_to_watchlist(sid, name=name, market=market)
         if ok:
             return f"✅ {sid} 已加入自選", None
-        return f"⚠️ {sid} 加入失敗 (可能已在自選或自選已滿)", None
+        return f"⚠️ {sid} 加入失敗 (自選已滿 15 檔, 或 Google Sheets 暫時連不上)", None
     except Exception as e:
         print(f"[tg_listener] wl {sid} err: {e}", flush=True)
         return "⚠️ 加自選失敗", None
@@ -226,9 +226,8 @@ def _handle_sl(market: str, sid: str):
             "stop_loss": stop,
             "name": _prev.get("name", ""),
             "set_date": _clock.tpe_today_str(),
-            # 一日一次去重靠這兩個欄位, 要保留, 否則同一天會重推停損警報
-            "fired_date": _prev.get("fired_date", ""),
-            "near_stop_fired_date": _prev.get("near_stop_fired_date", ""),
+            # 新停損一定低於現價, 不會馬上重推; 清掉去重章, 這樣同一天再跌破「新的」停損才會提醒
+            "fired_date": "", "near_stop_fired_date": "",
             # 診斷欄位
             "market": market, "ref_price": price, "stop": stop, "pct": STOP_PCT,
             "ts": _clock.utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -332,6 +331,8 @@ def _handle_closed(arg: str) -> str:
     lst = "、".join(days) if days else "無"
     if closed:
         return f"🌀 已標記 {day} 台股停市, 當天台股推播會跳過。\n目前標記: {lst}"
+    if day == "all":
+        return "✅ 已取消所有台股停市標記。"
     return f"✅ 已取消 {day} 的停市標記。\n目前標記: {lst}"
 
 
@@ -381,7 +382,7 @@ def handle_message(msg: dict) -> None:
     elif cmd == "del":
         from radar.core import watchlist_store
         ok = watchlist_store.remove_from_watchlist(sid)
-        send(chat_id, f"🗑️ {sid} 已移出自選" if ok else f"⚠️ {sid} 不在自選裡")
+        send(chat_id, f"🗑️ {sid} 已移出自選" if ok else f"⚠️ {sid} 移除失敗 (Google Sheets 暫時連不上), 請稍後再試")
     else:
         run_action(chat_id, {"chip": "ch", "news": "nw", "deep": "dp", "ai": "ai"}[cmd], market, sid)
 

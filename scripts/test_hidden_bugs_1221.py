@@ -37,8 +37,8 @@ class _MemState:
             p.stop()
 
 
-def _price_df(price):
-    return pd.DataFrame({"Close": [price, price]})
+def _price_df(price, day):
+    return pd.DataFrame({"Datetime": pd.to_datetime([f"{day} 09:30", f"{day} 09:35"]), "Close": [price, price]})
 
 
 class StopLossRatchetTests(unittest.TestCase):
@@ -55,8 +55,8 @@ class StopLossRatchetTests(unittest.TestCase):
         from radar.core import clock, holdings_store
         from radar.data import data_sources as ds
         with patch.object(holdings_store, "load_holdings", return_value=holdings), \
-             patch.object(ds, "fetch_yf_history", return_value=_price_df(price)), \
-             patch.object(clock, "tpe_today_str", return_value=day):
+             patch.object(ds, "fetch_yf_history", return_value=_price_df(price, day)), \
+             patch.object(clock, "market_today", return_value=dt.date.fromisoformat(day)):
             return ht.check_stop_loss_breaches()
 
     def test_rule_stop_does_not_trail_price_down(self):
@@ -95,7 +95,7 @@ class StopLossRatchetTests(unittest.TestCase):
 
 
 class IntradayCapTests(unittest.TestCase):
-    """#2 早上推過「今日大跌」, 下午跌破停損仍要推; #3 冷卻中跌破停損也要推。"""
+    """#2 早上推過「今日大跌」, 下午高點回吐仍要推 (跌破停損改由 holdings_tracker 推, 見 test_hidden_bugs_1223)。"""
 
     def _run(self, state, alert):
         from radar.alerts import holdings_intraday_alert as hi
@@ -110,29 +110,24 @@ class IntradayCapTests(unittest.TestCase):
             return hi.check_holdings_intraday_risk()
 
     def _alert(self):
-        return {"stock_id": "2330", "market": "TW", "triggers": ["今日大跌 -4%", "跌破停損 950"],
-                "trigger_kinds": ["drop", "stop"]}
+        return {"stock_id": "2330", "market": "TW", "triggers": ["今日大跌 -4%", "從高點回吐 -6%"],
+                "trigger_kinds": ["drop", "drawdown"]}
 
     def _today(self):
         return dt.datetime.now(UTC).strftime("%Y-%m-%d")
 
-    def test_stop_after_drop_is_pushed(self):
+    def test_drawdown_after_drop_is_pushed(self):
         st = {"holdings_intraday_alert": {"date": self._today(), "stocks_alerted": ["2330|drop"],
                                           "last_batch_at": None}}
         got = self._run(st, self._alert())
-        self.assertEqual(got[0]["trigger_kinds"], ["stop"])
-        self.assertEqual(got[0]["triggers"], ["跌破停損 950"])
+        self.assertEqual(got[0]["trigger_kinds"], ["drawdown"])
+        self.assertEqual(got[0]["triggers"], ["從高點回吐 -6%"])
 
-    def test_legacy_record_does_not_block_stop(self):
-        st = {"holdings_intraday_alert": {"date": self._today(), "stocks_alerted": ["2330"],
-                                          "last_batch_at": None}}
-        self.assertEqual(self._run(st, self._alert())[0]["trigger_kinds"], ["stop"])
-
-    def test_cooldown_lets_stop_through(self):
+    def test_cooldown_blocks(self):
         recent = (dt.datetime.now(UTC) - dt.timedelta(minutes=5)).isoformat()
         st = {"holdings_intraday_alert": {"date": self._today(), "stocks_alerted": [],
                                           "last_batch_at": recent}}
-        self.assertEqual(self._run(st, self._alert())[0]["trigger_kinds"], ["stop"])
+        self.assertEqual(self._run(st, self._alert()), [])
 
     def test_cooldowns_shorter_than_monitor_interval(self):
         from radar.alerts import holdings_intraday_alert as hi, news_event_alert as ne
@@ -142,8 +137,8 @@ class IntradayCapTests(unittest.TestCase):
     def test_mark_records_kinds(self):
         from radar.alerts import holdings_intraday_alert as hi
         with _MemState() as m:
-            hi.mark_alerts_sent([{"stock_id": "2330", "trigger_kinds": ["stop"]}])
-            self.assertEqual(m.state["holdings_intraday_alert"]["stocks_alerted"], ["2330|stop"])
+            hi.mark_alerts_sent([{"stock_id": "2330", "trigger_kinds": ["drop"]}])
+            self.assertEqual(m.state["holdings_intraday_alert"]["stocks_alerted"], ["2330|drop"])
 
 
 class NewsCapBeforeGeminiTests(unittest.TestCase):

@@ -38,7 +38,7 @@ HELP_TEXT = (
     "/wl — 我的自選股 (點一下就能查)\n"
     "/add 代號 — 加入自選　/del 代號 — 移出自選\n"
     "/closed — 標記台股今天停市 (颱風假), 推播就不會照常跑; "
-    "<code>/closed 明天</code>、<code>/closed 2027-08-01</code>、<code>/closed 取消</code>\n\n"
+    "<code>/closed 明天</code>、<code>/closed 2027-08-01</code>、<code>/closed 取消</code> (清掉全部)\n\n"
     "查詢結果下方有按鈕, 可以直接看籌碼、新聞、AI 分析或重新整理。"
 )
 
@@ -79,6 +79,8 @@ def parse_closed_arg(arg: str, today) -> Tuple[Optional[str], bool]:
         if a.startswith(w):
             closed, a = False, a[len(w):].strip()
             break
+    if not closed and a in ("", "全部", "all"):
+        return "all", False  # 只打「取消」= 清掉所有標記 (原本只取消今天, 標記的是明天就沒用)
     if a in ("", "今天", "今日", "today"):
         return today.isoformat(), closed
     if a in ("明天", "明日", "tomorrow"):

@@ -140,38 +140,20 @@ def _compute_technicals(df: pd.DataFrame) -> Dict:
 # ---------------------------------------------------------------------------
 # 新聞 (重用 yfinance)
 # ---------------------------------------------------------------------------
-_FETCH_NEWS_LOGGED_ERR = False
+def _fetch_news(stock_id: str, name: str, market: str = "") -> List[Dict]:
+    """抓近期該檔個股新聞。
 
-
-def _fetch_news(stock_id: str, name: str) -> List[Dict]:
-    """抓近期該檔個股新聞 (yfinance get_news)."""
-    global _FETCH_NEWS_LOGGED_ERR
-    last_err = None
-    try:
-        import yfinance as yf
-        for suffix in [".TW", ".TWO"]:
-            try:
-                t = yf.Ticker(f"{stock_id}{suffix}")
-                news = t.news or []
-                if news:
-                    out = []
-                    for n in news[:5]:
-                        title = n.get("title") or ""
-                        publisher = n.get("publisher") or ""
-                        link = n.get("link") or ""
-                        if title:
-                            out.append({"title": title, "publisher": publisher, "link": link})
-                    if out:
-                        return out
-            except Exception as _e:
-                last_err = _e
-                continue
-    except Exception as _e:
-        last_err = _e
-    # 第一次失敗印一次 — 401/429 應該至少 log 一次, 不要永遠靜默
-    if last_err is not None and not _FETCH_NEWS_LOGGED_ERR:
-        print(f"[holdings_analyzer._fetch_news] {stock_id} {type(last_err).__name__}: {last_err}", flush=True)
-        _FETCH_NEWS_LOGGED_ERR = True
+    Bug fix (2026-12-23): 原本自己解析 yfinance 的舊平格式, 新版改成 {"content": {...}} 後永遠回空;
+    而且只試 .TW / .TWO, 美股持倉一定沒新聞。改用已相容兩種格式的 ds.fetch_yahoo_news。
+    """
+    mk = (market or _mcode.detect_market(stock_id)).upper()
+    for suffix in ([".TW", ".TWO"] if mk == "TW" else [""]):
+        items = [{"title": n.get("title") or "", "publisher": n.get("publisher") or "",
+                  "link": n.get("link") or ""}
+                 for n in (ds.fetch_yahoo_news(f"{stock_id}{suffix}", max_n=5) or [])
+                 if n.get("title")]
+        if items:
+            return items
     return []
 
 
@@ -367,8 +349,9 @@ def _analyze_one(item: Dict, with_ai: bool = True) -> Optional[Dict]:
         chip = {}
     # news
     try:
-        news = _fetch_news(sid, name)
-    except Exception:
+        news = _fetch_news(sid, name, _mk)
+    except Exception as e:
+        print(f"[holdings_analyzer] {sid} 新聞抓取失敗: {e}", flush=True)
         news = []
     # gemini (with_ai=False: 先收集資料, 由 analyze_all_holdings 批次一起問)
     advice = _gemini_holding_advice(item, tech, chip, news) if with_ai else None
