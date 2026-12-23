@@ -345,5 +345,34 @@ class TrackerTests(unittest.TestCase):
             self.assertFalse(t.import_history_from_csv(b"a,b\n1,2\n")["ok"])
 
 
+def _py312_only_fstrings(src: str) -> list:
+    """GitHub Actions 跑 Python 3.11: f-string 的 {} 裡不能用同一種引號或反斜線 (3.12+ 才行)。"""
+    import io
+    import tokenize
+    bad, stack = [], []
+    for t in tokenize.generate_tokens(io.StringIO(src).readline):
+        name = tokenize.tok_name[t.type]
+        if name == "FSTRING_END":
+            stack.pop()
+            continue
+        if name not in ("FSTRING_START", "STRING"):
+            continue
+        q = t.string.lstrip("rRfFbBuU")
+        q = q[:3] if q[:3] in ('"""', "'''") else q[:1]
+        if stack and (q in stack or (name == "STRING" and "\\" in t.string)):
+            bad.append(t.start[0])
+        if name == "FSTRING_START":
+            stack.append(q)
+    return bad
+
+
+@unittest.skipIf(sys.version_info < (3, 12), "3.11 直接就會 SyntaxError")
+class Py311SyntaxTests(unittest.TestCase):
+    def test_no_py312_only_fstrings(self):
+        self.assertEqual(_py312_only_fstrings('x = f"{f"{1}"}"\n'), [1])
+        for f in [ROOT / "app.py", *ROOT.glob("radar/**/*.py"), *ROOT.glob("scripts/*.py")]:
+            self.assertEqual(_py312_only_fstrings(f.read_text(encoding="utf-8-sig")), [], f)
+
+
 if __name__ == "__main__":
     unittest.main()

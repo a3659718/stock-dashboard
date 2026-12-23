@@ -365,6 +365,10 @@ _IPO_RULES = (
 )
 
 
+def _offer_text(offer: float) -> str:
+    return f"{offer:.2f}" if offer else "未公布"
+
+
 def _ipo_brief(ipo: Dict) -> str:
     sid = ipo.get("stock_id", "")
     name = ipo.get("stock_name", "")
@@ -373,7 +377,7 @@ def _ipo_brief(ipo: Dict) -> str:
     desc = ipo.get("business_description", "") or "(未提供)"
     industry_pe = _estimate_industry_pe(industry) or 18
     themes = _classify_theme(desc, name, industry)
-    return (f"代號: {sid}\n股名: {name}\n產業: {industry}\n承銷價: {f"{offer:.2f}" if offer else "未公布"}\n業務: {desc[:300]}\n"
+    return (f"代號: {sid}\n股名: {name}\n產業: {industry}\n承銷價: {_offer_text(offer)}\n業務: {desc[:300]}\n"
             f"同業平均 PE: {industry_pe}\n題材: {' / '.join(themes) if themes else '無明顯'}")
 
 
@@ -466,7 +470,7 @@ def _gemini_analyze_ipo(ipo: Dict) -> Dict:
                 prompt = (
                     "你是新股分析師. 評估這檔 IPO 值不值得買, 給 JSON (繁中, 不要其他字):\n\n"
                     f"代號: {sid}\n股名: {name}\n產業: {industry}\n"
-                    f"承銷價: {f'{offer:.2f} 元' if offer else '未公布'}\n業務: {desc[:300]}\n"
+                    f"承銷價: {_offer_text(offer)}\n業務: {desc[:300]}\n"
                     f"同業平均 PE: {industry_pe}\n題材: {' / '.join(themes) if themes else '無明顯'}\n\n"
                     "JSON 格式:\n"
                     "{\n"
