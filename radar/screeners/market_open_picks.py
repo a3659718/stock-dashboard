@@ -490,14 +490,7 @@ def _gemini_close_reasoning(tw_themes: pd.DataFrame, jp_pct: float, kr_pct: floa
 - 哪些族群是「台股獨秀」? (台股漲、日韓不漲；或反過來)
 - 對「台股獨秀」族群，可能是什麼原因 (法人佈局 / 訊息面 / 籌碼結構)
 
------- 明日開盤推測 ------
-- 區域同步族群: 日韓收盤後到台股次日開盤前的影響
-- 留意可能影響台股的隔夜訊號 (美股 / 油價 / 美元 / Fed 等)
-
------- 操作節奏 ------
-- 給 1-2 個具體建議 (持續觀察 / 待回測支撐 / 區域同步續航 / 規避台股獨秀股 等)
-
-結尾加「以上分析僅供參考，不構成投資建議」。"""
+不要重複列出上面的漲跌數字; 不要寫明日預測與操作建議 (同一封訊息後面有專門的隔日策略)。"""
 
     try:
         from radar.analysis import gemini_client as genai  # 新 SDK + 統一模型 (2026-12-12)
@@ -1098,8 +1091,9 @@ def _gemini_holiday_reasoning(spy_pct: float, qqq_pct: float, dia_pct: float,
         return ""
 
 
-def get_holiday_news_summary() -> Dict:
-    """假日重大消息推播資料."""
+def get_holiday_news_summary(updates_only: bool = False) -> Dict:
+    """假日重大消息推播資料. updates_only: 只要之前假日 / 週末推播沒列過的新聞 (週日用), 不選潛力股。"""
+    from radar.core import push_seen
     spy = ds.fetch_yf_history("SPY", period="2d", interval="1d")
     qqq = ds.fetch_yf_history("QQQ", period="2d", interval="1d")
     dia = ds.fetch_yf_history("DIA", period="2d", interval="1d")
@@ -1125,8 +1119,9 @@ def get_holiday_news_summary() -> Dict:
         from radar.data import news_sources
         # 用 fetch_finance_news 聚合純財經 RSS + 含財經關鍵字的一般新聞
         # (避免推到假日的 weekend 政治 / 體育 / 娛樂等噪音)
-        raw_news = news_sources.fetch_finance_news(max_items=10)
-        news = raw_news or []
+        raw_news = news_sources.fetch_finance_news(max_items=20)
+        _known = push_seen.seen("holiday_news", 80)
+        news = [n for n in (raw_news or []) if push_seen.text_key(n.get("title")) not in _known]
         # 補 sentiment score (title 關鍵字評分) — fmt_holiday_news 用 sentiment 顯示 📈/📉/▪
         try:
             from radar.analysis import stock_catalyst
@@ -1149,9 +1144,14 @@ def get_holiday_news_summary() -> Dict:
     trump = []
     try:
         from radar.data import news_sources
-        trump = news_sources.fetch_trump_truth_social(max_items=3)
-    except Exception:
-        pass
+        _known_t = push_seen.seen("trump", 80)
+        trump = [t for t in (news_sources.fetch_trump_truth_social(max_items=3) or [])
+                 if push_seen.text_key(t.get("text")) not in _known_t]
+    except Exception as _te:
+        print(f"[market_open_picks] trump (holiday) failed: {_te}", flush=True)
+    if updates_only:
+        return {"news": news, "trump": trump,
+                "ai_text": _gemini_holiday_reasoning(spy_pct, qqq_pct, dia_pct, asia, news) if news else ""}
     potential_picks = []
     try:
         from radar.screeners import potential_picker

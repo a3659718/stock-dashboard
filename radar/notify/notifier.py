@@ -677,6 +677,27 @@ def _fmt_prediction_block(prediction: dict, accuracy: dict) -> list:
     return out
 
 
+def laggard_rows(info: dict, laggards_ai: dict) -> list:
+    """一個族群實際會印出來的落後股 (依跟漲機會排序, 最多 4 檔)。"""
+    lag_df = (info or {}).get("laggards")
+    if lag_df is None or getattr(lag_df, "empty", False):
+        return []
+    rows = []
+    for _, r in lag_df.iterrows():
+        sid = str(r.get("stock_id") or r.get("symbol") or "")
+        ai = laggards_ai.get(sid, {})
+        rows.append({"sid": sid, "name": r.get("stock_name", "") or "", "today_pct": r.get("今日%"),
+                     "ratio": r.get("量比"), "chance": ai.get("chance", "—"), "reason": ai.get("reason", "")})
+    rows.sort(key=lambda x: {"高": 0, "中": 1, "低": 2}.get(x["chance"], 9))
+    return rows[:4]
+
+
+def _fmt_carry_over(data: dict) -> list:
+    """中盤: 開盤推播列過的股票只留一行現況, 不重列細節。"""
+    carry = data.get("carry_over") or []
+    return ["", "<b>開盤名單現況</b>", "  " + " · ".join(_esc(c) for c in carry)] if carry else []
+
+
 def _fmt_laggards_block(laggards: dict, laggards_ai: dict, market: str = "TW") -> list:
 
     if not laggards:
@@ -684,34 +705,17 @@ def _fmt_laggards_block(laggards: dict, laggards_ai: dict, market: str = "TW") -
 
     out = ["", "------ 跟漲機會 (族群熱、個股還沒跟漲) ------"]
 
-    # 排序: chance=高 在前
-    chance_rank = {"高": 0, "中": 1, "低": 2}
-
     for theme, info in laggards.items():
         theme_avg = info.get("theme_avg", 0)
         lag_df = info.get("laggards")
         if lag_df is None or (hasattr(lag_df, "empty") and lag_df.empty):
             continue
 
-        # 蒐集所有 lag 加上 AI 分析
-        rows_with_ai = []
-        for _, r in lag_df.iterrows():
-            sid = str(r.get("stock_id") or r.get("symbol") or "")
-            ai = laggards_ai.get(sid, {})
-            rows_with_ai.append({
-                "sid": sid,
-                "name": r.get("stock_name", "") or "",
-                "today_pct": r.get("今日%"),
-                "ratio": r.get("量比"),
-                "chance": ai.get("chance", "—"),
-                "reason": ai.get("reason", ""),
-            })
-        # 按 chance 排序
-        rows_with_ai.sort(key=lambda x: chance_rank.get(x["chance"], 9))
+        rows_with_ai = laggard_rows(info, laggards_ai)
 
         out.append("")
         out.append(f"<b>[{_esc(theme)}] 族群均漲 +{_esc(theme_avg)}%</b>")
-        for r in rows_with_ai[:4]:
+        for r in rows_with_ai:
             sid = r["sid"]
             nm = r["name"]
             tp = r["today_pct"]
@@ -958,6 +962,7 @@ def fmt_tw_open_picks(data: dict, ai_text: str = "") -> str:
                         lines.append(f"       {reason}")
 
     # 落後股 / 跟漲機會
+    lines.extend(_fmt_carry_over(data))
     lines.extend(_fmt_laggards_block(
         data.get("laggards") or {},
         data.get("laggards_ai") or {},
@@ -1170,6 +1175,14 @@ def fmt_weekend_recap(data: dict) -> str:
     return _truncate_tg_msg(base + "\n" + "\n".join(extras))
 
 
+def fmt_weekend_update(data: dict) -> str:
+    """週日: 週六已推過完整版 (週末沒有交易, 指數 / ETF / 新股都一樣) → 只推新的消息; 沒有就回空字串。"""
+    if not (data.get("news") or data.get("trump")):
+        return ""
+    return fmt_holiday_news({k: data.get(k) for k in ("news", "trump", "ai_text")}).replace(
+        "台股休市日 · 全球重大消息整理", "週末更新 · 昨天之後的新消息", 1)
+
+
 def fmt_holiday_news(data: dict) -> str:
     """假日 22:00 重大消息推播."""
     if not data:
@@ -1193,11 +1206,9 @@ def fmt_holiday_news(data: dict) -> str:
         except (TypeError, ValueError):
             return 0.0
     spy_pct, qqq_pct, dia_pct = _to_f(spy_pct), _to_f(qqq_pct), _to_f(dia_pct)
-    lines = [
-        "<b>台股休市日 · 全球重大消息整理</b>",
-        "",
-        f"美股: SPY {spy_pct:+.2f}%   QQQ {qqq_pct:+.2f}%   DIA {dia_pct:+.2f}%",
-    ]
+    lines = ["<b>台股休市日 · 全球重大消息整理</b>"]
+    if "spy_pct" in data:
+        lines += ["", f"美股: SPY {spy_pct:+.2f}%   QQQ {qqq_pct:+.2f}%   DIA {dia_pct:+.2f}%"]
     if fg.get("score") is not None:
         try:
             lines.append(f"CNN F&amp;G: {float(fg['score']):.0f} ({_esc(fg.get('rating',''))})")
@@ -1314,15 +1325,28 @@ def _entry_zone_bar(current, entry_low, entry_high, width: int = 14) -> str:
     return f"[{bar}]  在區間內 (進場中)"
 
 
+def visible_potential_picks(picks: list, hide_low_rr: bool = True, rr_threshold: float = 1.5) -> list:
+    """實際會印出來的潛力股 [(pick, R:R)] — R:R 太低的不印。"""
+    out = []
+    for p in picks:
+        rr = _compute_rr(p.get("entry_low"), p.get("entry_high"),
+                         p.get("target_price"), p.get("stop_loss"))
+        if hide_low_rr and rr is not None and rr < rr_threshold:
+            continue
+        out.append((p, rr))
+    return out
+
+
 def _fmt_potential_picks_block(picks: list, hide_low_rr: bool = True,
-                                  rr_threshold: float = 1.5) -> list:
+                                  rr_threshold: float = 1.5, repeat: list = None) -> list:
     """5 支台股潛力股 + 目標價 (簡潔風格少 emoji).
 
     hide_low_rr=True 時, R:R < rr_threshold 的會直接剔除 (不顯示).
     """
+    rep_line = ["", "<i>台股潛力股, 稍早已列過: " + _esc("、".join(repeat)) + "</i>"] if repeat else []
     if not picks:
-        return []
-    out = ["", "------ 台股潛力股 Top 5 (含目標價) ------"]
+        return rep_line
+    out = ["", f"------ 台股潛力股{' (新增)' if repeat else ' Top 5'} (含目標價) ------"]
     def _safe_int_or_dash(v):
         try:
             if v is None:
@@ -1334,16 +1358,11 @@ def _fmt_potential_picks_block(picks: list, hide_low_rr: bool = True,
         except (TypeError, ValueError):
             return "—"
 
-    # 先算每檔 R:R, 過濾掉低 R:R 後再 render
-    enriched = []
-    for p in picks:
-        rr = _compute_rr(p.get("entry_low"), p.get("entry_high"),
-                         p.get("target_price"), p.get("stop_loss"))
-        if hide_low_rr and rr is not None and rr < rr_threshold:
-            continue
-        enriched.append((p, rr))
+    enriched = visible_potential_picks(picks, hide_low_rr, rr_threshold)
 
     if not enriched:
+        if repeat:
+            return rep_line
         out.append("(本日無 R:R ≥ {:.2f} 的標的)".format(rr_threshold))
         return out
 
@@ -1415,7 +1434,7 @@ def _fmt_potential_picks_block(picks: list, hide_low_rr: bool = True,
             pass
         if reason:
             out.append(f"   {reason}")
-    return out
+    return out + rep_line
 
 
 def fmt_us_close_analysis(data: dict) -> str:
@@ -1461,17 +1480,19 @@ def fmt_us_close_analysis(data: dict) -> str:
             lines.append(f"  {_esc(sym)} {_esc(name)}: {_safe_pct(r1_raw)}")
 
     # 5 支台股潛力股 + 目標價
-    lines.extend(_fmt_potential_picks_block(data.get("potential_picks") or []))
+    lines.extend(_fmt_potential_picks_block(data.get("potential_picks") or [], repeat=data.get("potential_repeat")))
+    _listed = {str(p.get("stock_id", "")) for p, _ in visible_potential_picks(data.get("potential_picks") or [])}
 
     # 受惠美股的台股推薦
     beneficiaries = data.get("beneficiaries") or {}
     reasons = data.get("beneficiary_reasons") or {}
-    if beneficiaries:
+    if any(str(p.get("stock_id", "")) not in _listed
+           for i in beneficiaries.values() for p in i.get("picks", [])):
         lines.append("")
         lines.append("------ 受惠美股強勢 · 台股可能上漲 ------")
         for theme, info in beneficiaries.items():
             drivers = info.get("drivers", [])
-            picks = info.get("picks", [])
+            picks = [p for p in info.get("picks", []) if str(p.get("stock_id", "")) not in _listed]
             if not picks:
                 continue
             drivers_str = _esc("、".join(drivers))
@@ -1530,7 +1551,10 @@ def fmt_us_close_analysis(data: dict) -> str:
         risk = _pr.analyze_portfolio_risk()
         if risk and risk.get("holdings_n", 0) > 0:
             warns = risk.get("warnings", [])
-            real_warns = [w for w in warns if "🔴" in w or "🟡" in w]
+            # 同樣的組合警語下午台股盤後已推過 → 不重複
+            from radar.core import push_seen as _ps_seen
+            _known = _ps_seen.seen("risk_warn", 20)
+            real_warns = [w for w in warns if ("🔴" in w or "🟡" in w) and _ps_seen.warn_key(w) not in _known]
             if real_warns:
                 lines.append("")
                 lines.append("━━━━━━━ ⚠️ 組合風險 ━━━━━━━")
@@ -2530,6 +2554,20 @@ def fmt_weak_open_alerts(alerts: list) -> str:
     return _truncate_tg_msg("\n".join(lines).rstrip())
 
 
+_NEWS_CAPS = {"HIGH": 5, "MED": 3, "LOW": 2}
+
+
+def shown_news_titles(alerts: list) -> list:
+    """fmt_news_event_alerts 實際印出來的標題 (每一級有上限)。"""
+    out, n = [], {"HIGH": 0, "MED": 0, "LOW": 0}
+    for a in alerts or []:
+        lv = a.get("urgency") if a.get("urgency") in ("HIGH", "MED") else "LOW"
+        n[lv] += 1
+        if n[lv] <= _NEWS_CAPS[lv]:
+            out.append(a.get("title", ""))
+    return out
+
+
 def fmt_news_event_alerts(alerts: list, impact_analysis: str = "") -> str:
     """事件型新聞推播 (news_event_alert.check_news_events 用).
 
@@ -2565,9 +2603,9 @@ def fmt_news_event_alerts(alerts: list, impact_analysis: str = "") -> str:
     # 用戶要求「少給一點新聞連結, 主要留內容」→ 每區塊設上限, 只列最重要的幾則,
     # 其餘用「…還有 N 則」帶過。急報(HIGH)較寬鬆, 注意/一般收緊。Gemini 影響分析照留。
     section_alerts = [
-        ("🚨 急報", high_alerts, 5),
-        ("⚠️ 注意", med_alerts, 3),
-        ("📰 一般", low_alerts, 2),
+        ("🚨 急報", high_alerts, _NEWS_CAPS["HIGH"]),
+        ("⚠️ 注意", med_alerts, _NEWS_CAPS["MED"]),
+        ("📰 一般", low_alerts, _NEWS_CAPS["LOW"]),
     ]
     for sect_title, sect_list, _cap in section_alerts:
         if not sect_list:
@@ -3115,7 +3153,9 @@ def fmt_holdings_daily(holdings: list) -> str:
             f"  <code>{_esc(sid)}</code> {_esc(name)} {_fmt_num(cur) if cur else '—'} ({sign}{today:.2f}%) → "
             f"<b>{_esc(action)}</b> 隔日{_esc(prob)}%"
         )
-    if summary_lines:
+    # 摘要已經有現價 / 今日% / 建議 / 隔日機率 → 下面每檔細節不再重印; 只有 1 檔就不需要摘要
+    has_summary = len(summary_lines) > 1
+    if has_summary:
         lines.append("<b>摘要</b>")
         lines.extend(summary_lines)
         lines.append("")
@@ -3136,7 +3176,9 @@ def fmt_holdings_daily(holdings: list) -> str:
 
         # 標題行
         # Bug fix (2026-12-10): 現價 / 進場價原本直接印 float (可能出現 226.49999999)
-        head = f"<b>{_esc(sid)} {_esc(name)}</b> {_fmt_num(cur)} ({sign}{today:.2f}%)"
+        head = f"<b>{_esc(sid)} {_esc(name)}</b>"
+        if not has_summary:
+            head += f" {_fmt_num(cur)} ({sign}{today:.2f}%)"
         if ep:
             try:
                 ep_f = float(ep)
@@ -3184,7 +3226,9 @@ def fmt_holdings_daily(holdings: list) -> str:
         sl = adv.get("stop_loss")
         prob = adv.get("next_day_up_prob", 50)
 
-        action_line = f"  建議: <b>{_esc(action)}</b> (信心 {_esc(conf)}%) · 隔日漲機率 {_esc(prob)}%"
+        action_line = f"  建議: <b>{_esc(action)}</b> (信心 {_esc(conf)}%)"
+        if not has_summary:
+            action_line += f" · 隔日漲機率 {_esc(prob)}%"
         lines.append(action_line)
         price_parts = []
         if ts: price_parts.append(f"短期目標 {_esc(ts)}")
@@ -3320,6 +3364,7 @@ def fmt_us_open_picks(data: dict, ai_text: str = "") -> str:
                 lines.append(f"    {_el}")
 
     # 落後股 / 跟漲機會
+    lines.extend(_fmt_carry_over(data))
     lines.extend(_fmt_laggards_block(
         data.get("laggards") or {},
         data.get("laggards_ai") or {},
@@ -3327,7 +3372,7 @@ def fmt_us_open_picks(data: dict, ai_text: str = "") -> str:
     ))
 
     # 5 支台股潛力股 + 目標價
-    lines.extend(_fmt_potential_picks_block(data.get("potential_picks") or []))
+    lines.extend(_fmt_potential_picks_block(data.get("potential_picks") or [], repeat=data.get("potential_repeat")))
 
     if ai_text:
         lines.append("")

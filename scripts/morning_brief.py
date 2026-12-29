@@ -24,6 +24,8 @@ scripts/morning_brief.py
 from __future__ import annotations
 
 import datetime as dt
+import functools
+import re
 import sys
 import time
 import traceback
@@ -31,6 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from radar.core import push_seen
 from radar.data import data_sources as ds
 from radar.notify import notifier
 # Bug fix (2026-09-07): 本檔原本把 Yahoo 新聞標題 / 連結 / 股名原封不動塞進 HTML 訊息。
@@ -103,6 +106,9 @@ def _section_pick_review() -> str:
 # ---------------------------------------------------------------------------
 def _section_us_overnight() -> str:
     """美股隔夜 + SOX + NDX 表現."""
+    # 清晨的美股收盤推播已送達 → 只留一行漲跌 (點位 / Fear&Greed / 板塊那封都有)
+    brief = push_seen.slot_sent("us_close", 6)
+    short = []
     lines = ["🌎 <b>美股隔夜</b>"]
     # Bug fix (2026-12-10): 原本抓 SPY / QQQ / DIA (ETF) 卻標成 S&P500 / Nasdaq100 / Dow →
     # 顯示「S&P500: 722.95」, 跟看盤軟體的指數點位 (~7,200) 對不上。改抓真正的指數。
@@ -125,8 +131,12 @@ def _section_us_overnight() -> str:
             pct = (last / prev - 1) * 100
             arrow = "🟢" if pct > 0 else "🔴" if pct < 0 else "⚪"
             lines.append(f"  {arrow} {name}: {last:,.2f} ({pct:+.2f}%)")
-        except Exception:
+            short.append(f"{arrow} {name} {pct:+.2f}%")
+        except Exception as e:
+            print(f"[morning_brief] {sym} 失敗: {e}", flush=True)
             continue
+    if brief:
+        return "\n".join([lines[0], "  " + " · ".join(short)]) if short else ""
     # Fear & Greed
     try:
         fg = ds.fetch_fear_greed()
@@ -141,6 +151,8 @@ def _section_us_overnight() -> str:
 # Section 2: 板塊輪動 (今日強勢板塊 Top 3)
 # ---------------------------------------------------------------------------
 def _section_sector_rotation() -> str:
+    if push_seen.slot_sent("us_close", 6):
+        return ""  # 清晨美股收盤那封已列出全部 11 個板塊
     try:
         sectors = ds.fetch_sector_rotation()
         if sectors is None or sectors.empty or "1d_%" not in sectors.columns:
@@ -160,81 +172,59 @@ def _section_sector_rotation() -> str:
 # ---------------------------------------------------------------------------
 # Section 3: AI / 半導體相關新聞 (從 SPY/QQQ/NVDA news pool 抽出題材命中的)
 # ---------------------------------------------------------------------------
-def _section_ai_news() -> str:
-    try:
-        # 抓 NVDA, AVGO, AMD, SMCI, PLTR, ARM, ASML 的新聞
-        ai_symbols = ["NVDA", "AVGO", "AMD", "SMCI", "PLTR", "ARM", "ASML",
-                       "GOOGL", "MSFT", "META"]
-        ai_keywords = ["ai", "artificial intelligence", "chip", "semiconductor",
-                        "gpu", "hbm", "data center", "llm", "openai", "anthropic",
-                        "nvidia", "tsmc"]
-        all_news = []
-        seen = set()
-        for sym in ai_symbols:
-            news = ds.fetch_yahoo_news(sym, max_n=4)
-            for n in news:
-                title = (n.get("title") or "").strip()
-                if not title or title in seen:
+_AI_RE = re.compile(r"\b(ai|artificial intelligence|chips?|chipmakers?|semiconductors?|gpus?|hbm|data centers?|"
+                    r"llms?|openai|anthropic|nvidia|tsmc)\b", re.I)
+_MACRO_RE = re.compile(r"\b(fed|fomc|inflation|cpi|interest rates?|rate cuts?|powell|treasur(y|ies)|yields?|"
+                       r"tariffs?|trade war|oil|opec|gold|dollar)\b", re.I)
+
+
+@functools.lru_cache(maxsize=1)
+def _news_pool() -> list:
+    """AI 與總經兩區共用一份新聞: 同一事件的多家報導合併成一則, 昨夜新聞警報推過的不再列。
+
+    2026-12-30: 原本兩區各抓各的、只比對標題完全相同 → 同一件事在同一封出現 2~3 次;
+    而且 "ai" 是用子字串比對, "again" / "gains" 都算 AI 新聞。
+    """
+    from radar.notify import tg_bot
+    known = push_seen.seen("news_event", 20)
+    items, titles = [], set()
+    for syms, max_n in ((["NVDA", "AVGO", "AMD", "SMCI", "PLTR", "ARM", "ASML", "GOOGL", "MSFT", "META"], 4),
+                        (["SPY", "DIA", "TLT"], 6)):
+        for sym in syms:
+            for n in ds.fetch_yahoo_news(sym, max_n=max_n) or []:
+                t = (n.get("title") or "").strip()
+                k = push_seen.text_key(t)
+                if not k or k in titles or k in known or not (_AI_RE.search(t) or _MACRO_RE.search(t)):
                     continue
-                # 只留命中 AI keyword 的
-                t_low = title.lower()
-                if any(kw in t_low for kw in ai_keywords):
-                    seen.add(title)
-                    all_news.append(n)
-        # 取最近 5 則
-        all_news.sort(key=lambda x: x.get("providerPublishTime") or 0, reverse=True)
-        if not all_news:
-            return ""
-        lines = ["🤖 <b>AI / 半導體新聞</b>"]
-        for n in all_news[:5]:
-            title = (n.get("title") or "")[:90]
-            publisher = n.get("publisher", "")
-            link = n.get("link")
-            if link:
-                lines.append(f"  • <a href=\"{_EA(link)}\">{_E(title)}</a> <i>({_E(publisher)})</i>")
-            else:
-                lines.append(f"  • {_E(title)} <i>({_E(publisher)})</i>")
-        return "\n".join(lines)
-    except Exception:
+                titles.add(k)
+                items.append({"title": t, "link": n.get("link") or "", "source": n.get("publisher") or "",
+                              "ts": n.get("providerPublishTime") or 0})
+    return tg_bot.dedupe_news(items, "US", "", max_n=len(items) or 1)
+
+
+def _news_lines(head: str, items: list) -> str:
+    if not items:
         return ""
+    lines = [head]
+    for n in items:
+        t = _E(n["title"][:90])
+        if n.get("link"):
+            t = f'<a href="{_EA(n["link"])}">{t}</a>'
+        srcs = n.get("sources") or []
+        src = _E(srcs[0]) + (f" 等 {len(srcs)} 家" if len(srcs) > 1 else "") if srcs else ""
+        lines.append(f"  • {t}" + (f" <i>({src})</i>" if src else ""))
+    return "\n".join(lines)
+
+
+def _section_ai_news() -> str:
+    return _news_lines("🤖 <b>AI / 半導體新聞</b>", [n for n in _news_pool() if _AI_RE.search(n["title"])][:5])
 
 
 # ---------------------------------------------------------------------------
-# Section 4: 國際 / 總經 / 油價 / 美元 / FOMC
+# Section 4: 國際 / 總經 / 油價 / 美元 / FOMC (AI 區已列的不再列)
 # ---------------------------------------------------------------------------
 def _section_macro_news() -> str:
-    try:
-        macro_symbols = ["SPY", "DIA", "TLT"]
-        macro_keywords = ["fed", "fomc", "inflation", "cpi", "interest rate", "rate cut",
-                           "powell", "treasury", "yield", "tariff", "trade war",
-                           "oil", "opec", "gold", "dollar"]
-        all_news = []
-        seen = set()
-        for sym in macro_symbols:
-            news = ds.fetch_yahoo_news(sym, max_n=6)
-            for n in news:
-                title = (n.get("title") or "").strip()
-                if not title or title in seen:
-                    continue
-                t_low = title.lower()
-                if any(kw in t_low for kw in macro_keywords):
-                    seen.add(title)
-                    all_news.append(n)
-        all_news.sort(key=lambda x: x.get("providerPublishTime") or 0, reverse=True)
-        if not all_news:
-            return ""
-        lines = ["🌐 <b>國際 / 總經</b>"]
-        for n in all_news[:4]:
-            title = (n.get("title") or "")[:90]
-            publisher = n.get("publisher", "")
-            link = n.get("link")
-            if link:
-                lines.append(f"  • <a href=\"{_EA(link)}\">{_E(title)}</a> <i>({_E(publisher)})</i>")
-            else:
-                lines.append(f"  • {_E(title)} <i>({_E(publisher)})</i>")
-        return "\n".join(lines)
-    except Exception:
-        return ""
+    return _news_lines("🌐 <b>國際 / 總經</b>", [n for n in _news_pool() if not _AI_RE.search(n["title"])][:4])
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +335,11 @@ def _section_chip_price_pattern() -> str:
         notable = cpd.filter_by_strength(
             patterns, ["strong_bullish", "bullish", "warning", "bearish"]
         )
+        if not notable:
+            return ""
+        # 昨天 15:00 盤後已推過同一檔同一個模式 → 不再列
+        known = push_seen.seen("chip_pattern", 80)
+        notable = {s: r for s, r in notable.items() if f"{s}|{r.get('pattern', '')}" not in known}
         if not notable:
             return ""
         # 補上股名

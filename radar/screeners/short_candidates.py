@@ -271,6 +271,11 @@ def check_and_push_intraday_weak() -> Optional[Dict]:
     except Exception:
         pass
 
+    from radar.core import push_seen
+    picks = push_seen.drop_repeated_movers("tw_weak", picks)
+    if not picks:
+        return {"triggered": False, "reason": "all_pushed_today"}
+
     msg = _fmt_intraday_weak_msg(picks)
     # 末段加歷史績效 (空單訊號)
     try:
@@ -303,6 +308,7 @@ def check_and_push_intraday_weak() -> Optional[Dict]:
                 _ap.mark_picks_pushed(picks, "intraday_short_candidate", "down")
             except Exception:
                 pass
+            push_seen.remember_movers("tw_weak", picks)
         return {"triggered": True, "n_picks": len(picks), "sent": ok}
     except Exception as e:
         print(f"[intraday_weak] notifier 失敗: {e}", flush=True)

@@ -306,6 +306,8 @@ def check_and_push_if_surge() -> Optional[Dict]:
                     watchlist_store.save_monitor_state(state)
                 except Exception:
                     pass
+            from radar.core import push_seen
+            push_seen.remember_movers("tw_strong", picks)
             return {"triggered": True, "n_picks": len(picks), "sent": True}
         else:
             print(f"[strong_stock_alert] 推送失敗: {info}", flush=True)
@@ -593,6 +595,11 @@ def check_and_push_intraday_strong() -> Optional[Dict]:
     except Exception:
         pass
 
+    from radar.core import push_seen
+    picks = push_seen.drop_repeated_movers("tw_strong", picks)
+    if not picks:
+        return {"triggered": False, "reason": "all_pushed_today"}
+
     msg = _fmt_intraday_strong_msg(picks)
     # 推播末段加歷史績效
     try:
@@ -626,6 +633,7 @@ def check_and_push_intraday_strong() -> Optional[Dict]:
                 _ap.mark_picks_pushed(picks, "intraday_strong_stock", "up")
             except Exception:
                 pass
+            push_seen.remember_movers("tw_strong", picks)
         return {"triggered": True, "n_picks": len(picks), "sent": ok}
     except Exception as e:
         return {"triggered": False, "err": str(e)}

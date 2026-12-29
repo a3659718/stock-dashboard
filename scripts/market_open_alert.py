@@ -152,6 +152,12 @@ def _push_stop_loss_breaches(tag: str) -> None:
         print(f"[stop_loss] {tag} 檢查失敗 (non-fatal): {e}", flush=True)
 
 
+def _remember_holiday_news(data: dict) -> None:
+    """記下假日 / 週末推播印過的新聞與 Trump 言論, 下一封不再重複。"""
+    push_seen.mark("holiday_news", [push_seen.text_key(n.get("title")) for n in (data.get("news") or [])[:8]])
+    push_seen.mark("trump", [push_seen.text_key(t.get("text")) for t in (data.get("trump") or [])[:2]])
+
+
 def _snapshot_state_keys(keys) -> dict:
     """送出前先記下這幾個 key 的原值 (不存在記為 None), 送失敗時用來回滾。"""
     import copy as _copy
@@ -240,6 +246,7 @@ print("==================\n")
 from radar.analysis import ai_analyzer
 from radar.screeners import market_open_picks
 from radar.notify import notifier
+from radar.core import push_seen
 
 
 # === Monitor check timeout helper — 防單一 check 卡死 ===
@@ -422,6 +429,7 @@ def _run_us_open_main(market: str) -> bool:
             data["external_signals"] = _ns.fetch_external_signals_bounded(timeout_sec=5.0)
         except Exception as _ext_e:
             print(f"[{market}] external_signals 預抓失敗 (non-fatal, 主推照常送出): {_ext_e}", flush=True)
+        data = push_seen.trim_session(data, market)
         msg = notifier.fmt_us_open_picks(data, ai_text=ai_text)
         if market == "us_mid":
             msg = msg.replace("美股開盤 · 資金流向", "美股中盤更新 · 資金流向")
@@ -438,6 +446,7 @@ def _run_us_open_main(market: str) -> bool:
         if not ok_uo:
             _RUN_FLAGS["main_push_failed"] = True
         else:
+            push_seen.remember_session(data, market, msg)
             _claim_main_now(market)  # 主推送達即登記 (後面的次要掃描可能拖到 timeout, atexit 不會跑)
         return bool(ok_uo)
     # fmt 失敗 / 空訊息 → 主推沒送出去, 不可以讓次要 alert 的成功把 slot claim 掉
@@ -1169,6 +1178,7 @@ def main() -> int:
                 data["external_signals"] = _ns.fetch_external_signals_bounded(timeout_sec=5.0)
             except Exception as _ext_e:
                 print(f"[{market}] external_signals 預抓失敗 (non-fatal, 主推照常送出): {_ext_e}", flush=True)
+            data = push_seen.trim_session(data, market)
             msg = notifier.fmt_tw_open_picks(data, ai_text=ai_text)
             # 中盤版本標題改一下 (時間戳由 fmt 動態帶入, 這裡只換描述詞)
             if market == "tw_mid":
@@ -1207,7 +1217,7 @@ def main() -> int:
         # 兩者資料 15:00 都已就緒 (加權/日韓已收盤); 過長會由 send_message 自動分段, 不截斷。
         try:
             from radar.alerts import tw_post_market_summary as _pms
-            _pm_msg = _pms.build_post_market_msg()
+            _pm_msg = _pms.build_post_market_msg(main=data if msg else None)
             if _pm_msg:
                 msg = (msg + "\n\n━━━━━━━━━━━━━━━━━\n\n" + _pm_msg) if msg else _pm_msg
         except Exception as _pme:
@@ -1222,6 +1232,9 @@ def main() -> int:
             _tw_main_sent = bool(ok_c)
             if ok_c:
                 _claim_main_now(market)
+                from radar.alerts import tw_post_market_summary as _pms_sent
+                push_seen.mark("risk_warn", [push_seen.warn_key(w) for w in _pms_sent.LAST_RISK_WARNINGS],
+                               replace=True)
 
         # === 🎯 漲停前兆 / 潛伏吸籌 — 盤後推一封 (2026-08 新增: 原本只在 dashboard) ===
         # 為什麼放 15:00 盤後: 這個篩選器吃「今天完整的日線 + 籌碼」, 盤中資料還沒收完,
@@ -1275,7 +1288,9 @@ def main() -> int:
                 cpd_msg = _cpd.fmt_summary_tg(cpd_results, only_strong=True)
                 if cpd_msg and len(cpd_msg) > 80:  # 有實質內容才推
                     print(f"  Sending chip-price divergence ({len(cpd_msg)} chars)", flush=True)
-                    notifier.send_message(cpd_msg)
+                    ok_cpd, _ = notifier.send_message(cpd_msg)
+                    if ok_cpd:  # 隔天晨報不再列同一檔同一個模式
+                        push_seen.mark("chip_pattern", _cpd.summary_keys(cpd_results), replace=True)
         except Exception as _e:
             print(f"  chip_price_divergence section failed: {_e}", flush=True)
 
@@ -1333,6 +1348,8 @@ def main() -> int:
             ok_tw, info_tw = notifier.send_message(msg, disable_preview=True)
             print(f"[{market}] 主分析 TG send: ok={ok_tw} {info_tw}", flush=True)
             if ok_tw:
+                if market != "tw_close":
+                    push_seen.remember_session(data, market, msg)
                 _claim_main_now(market)
             else:
                 _main_push_failed(market, info_tw)
@@ -1508,6 +1525,7 @@ def main() -> int:
             data = market_open_picks.get_us_close_analysis()
             if data.get("ai_text"):
                 print(f"Gemini reasoning: {len(data['ai_text'])} chars")
+            data = push_seen.trim_session(data, "us_close")
             msg = notifier.fmt_us_close_analysis(data)
             # BUG FIX (CRITICAL): 之前缺 send_message → us_close 不推
             if msg:
@@ -1539,22 +1557,27 @@ def main() -> int:
         # #16: 台北日期。weekend_recap (14:02 UTC) 寫、holiday_news (14:32 UTC) 讀, 兩者同一基準
         today_str = _clock.tpe_today_str()
         try:
-            data = market_open_picks.get_weekend_recap_summary()
-            if data.get("next_week_outlook"):
-                print(f"Gemini next_week_outlook: {len(data['next_week_outlook'])} chars")
-            print(f"Got {len(data.get('news', []))} news items, "
-                  f"{len(data.get('week_perf', {}))} indices, "
-                  f"{len(data.get('etf_snapshot', []))} ETFs")
-            msg = notifier.fmt_weekend_recap(data)
+            from radar.core import watchlist_store as _ws_wk
+            import datetime as _dt_wk
+            _yday = (_clock.tpe_today() - _dt_wk.timedelta(days=1)).isoformat()
+            _repeat = (_ws_wk.load_monitor_state() or {}).get("weekend_recap_last_fired") == _yday
+            if _repeat:
+                # 週六已推完整版, 週末沒有交易 → 週日只推新消息
+                data = market_open_picks.get_holiday_news_summary(updates_only=True)
+                msg = notifier.fmt_weekend_update(data)
+            else:
+                data = market_open_picks.get_weekend_recap_summary()
+                msg = notifier.fmt_weekend_recap(data)
+            print(f"[weekend_recap] {'週日更新版' if _repeat else '完整版'}: {len(data.get('news') or [])} 則新聞", flush=True)
             # BUG FIX (CRITICAL): 之前只 build 沒 send → 用戶完全收不到週末推播
             if msg:
                 ok, info = notifier.send_message(msg)
                 print(f"[weekend_recap] TG send: ok={ok}, info={info}")
                 if not ok:
                     return 2
+                _remember_holiday_news(data)
             else:
-                print("[weekend_recap] empty msg, skip send")
-                return 0
+                print("[weekend_recap] 沒有新消息 → 不送")
             # 設 dedup flag — 讓 30 min 後的 holiday_news cron 知道週末摘要已推, 不要重複
             try:
                 from radar.core import watchlist_store
@@ -1598,6 +1621,8 @@ def main() -> int:
             if msg:
                 ok, info = notifier.send_message(msg)
                 print(f"[holiday_news] TG send: ok={ok}, info={info}")
+                if ok:
+                    _remember_holiday_news(data)
                 return 0 if ok else 2
             else:
                 print("[holiday_news] empty msg, skip send")
@@ -2016,6 +2041,8 @@ def main() -> int:
                           flush=True)
                     if ok_n:
                         _ne.clear_ai_wait(news_event_alerts)
+                        push_seen.mark("news_event", [push_seen.text_key(t) for t in
+                                                      notifier.shown_news_titles(news_event_alerts)])
                     # 已在送出前 claim; 送失敗才回滾 (讓下次能重試), 成功則維持已標記.
                     if not ok_n and _ne_claimed:
                         try:

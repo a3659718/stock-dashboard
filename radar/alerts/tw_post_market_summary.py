@@ -163,11 +163,10 @@ def _gemini_next_day_advice(twii: Dict, sectors: Dict, breadth: Dict, leaders: L
             bot_parts = [f"{s['sector']} {s['avg']:+.2f}%" for s in sectors["bot3"][:3]]
             lines.append(f"弱勢族群: {', '.join(bot_parts)}")
         lines.append("")
-        lines.append("(1) 今日盤勢解讀 (一句)")
-        lines.append("(2) 隔日操作建議 + 具體可留意台股個股 (代號, 2-3 檔)")
-        lines.append("(3) 🇺🇸 今晚美股可留意個股 (ticker, 對應台股連動族群, 2-3 檔)")
-        lines.append("(4) 留意風險 (一句)")
-        lines.append("個股務必含代號/ticker; 美股、台股都要給; 聚焦結論不要列數據。")
+        lines.append("(1) 隔日操作建議 + 具體可留意台股個股 (代號, 2-3 檔)")
+        lines.append("(2) 🇺🇸 今晚美股可留意個股 (ticker, 對應台股連動族群, 2-3 檔)")
+        lines.append("(3) 留意風險 (一句, 含可能影響台股的隔夜訊號)")
+        lines.append("個股務必含代號/ticker; 美股、台股都要給; 聚焦結論, 不要重述今日漲跌與盤勢。")
         prompt = "\n".join(lines)
         from radar.analysis.ai_analyzer import _get_model
         model = _get_model()
@@ -225,8 +224,17 @@ def _post_tldr_rule(twii: Dict, breadth: Dict) -> str:
     return f"加權 {pct:+.2f}% 近平盤{br} → 盤整待變, 看美股 + 籌碼再決定方向"
 
 
-def build_post_market_msg() -> str:
-    """TPE 16:00 台股今日總結 TG 訊息."""
+# 這封印出的組合警語 — 送達後由呼叫端記進 push_seen, 隔天清晨美股收盤那封就不再重複
+LAST_RISK_WARNINGS: List[str] = []
+
+
+def build_post_market_msg(main: Dict = None) -> str:
+    """台股今日總結 TG 訊息.
+
+    main: 併進 15:00 盤後總結時傳入那封的資料 → 前半段已經印過的 (加權漲跌、一句話、準確率) 不再印。
+    """
+    main = main or {}
+    LAST_RISK_WARNINGS.clear()
     # Bug fix: 台股假日不該推 (內容會是前一交易日資料但講「今日」)
     try:
         from radar.core import holiday_check
@@ -256,7 +264,7 @@ def build_post_market_msg() -> str:
         lines.append(f"⚠️ <i>部分數據可能延遲更新 (資料日期: {d}), 請以看盤軟體實際報價為準</i>")
         lines.append("")
     # 一句話定調 (置頂, 最醒目)
-    _tldr = _post_tldr(twii, breadth)
+    _tldr = "" if main.get("why_summary") else _post_tldr(twii, breadth)
     if _tldr:
         lines.append(f"🧭 <b>一句話</b>:{_tldr}")
         lines.append("")
@@ -264,12 +272,13 @@ def build_post_market_msg() -> str:
     if twii.get("current"):
         pct = twii.get("pct_vs_prev", 0)
         tag = "🟢" if pct >= 0 else "🔴"
+        if not main.get("twii_close"):
+            lines.append(
+                f"{tag} 加權 收 <b>{twii['current']:,.2f}</b> "
+                f"({pct:+.2f}%)"
+            )
         lines.append(
-            f"{tag} 加權 收 <b>{twii['current']:,.2f}</b> "
-            f"({pct:+.2f}%)"
-        )
-        lines.append(
-            f"  區間 {twii.get('low', 0):,.2f} - {twii.get('high', 0):,.2f} "
+            f"  加權區間 {twii.get('low', 0):,.2f} - {twii.get('high', 0):,.2f} "
             f"(振幅 {twii.get('range_pct', 0):.2f}%)"
         )
     # breadth
@@ -307,20 +316,13 @@ def build_post_market_msg() -> str:
                 f"  {tag} <code>{sid}</code> {ld.get('current', 0):,.2f} <b>{pct:+.2f}%</b>{stale_mark}"
             )
         lines.append("")
-    # === 新增: 今日決策摘要 (微台/台指期操作專用) ===
-    try:
-        decision = _build_decision_recap(twii, sectors, breadth, leaders)
-        if decision:
-            lines.append("━━━━━━━ 🎯 今日決策摘要 ━━━━━━━")
-            lines.append(decision)
-            lines.append("")
-    except Exception as _de:
-        print(f"[post_market] decision_recap fail: {_de}", flush=True)
-
     # === 新增 (#8): 持倉 RSI 背離 → 只給「動作建議」, 不顯示指標細節 ===
     try:
         from radar.analysis import rsi_divergence as _rd
         divs = _rd.scan_holdings_for_divergence()
+        from radar.core import push_seen
+        if push_seen.slot_sent("us_close", 12):
+            divs = [d for d in divs if d.get("market") != "US"]  # 清晨美股收盤已推過, 仍是同一根 K 棒
         if divs:
             bear = [d for d in divs if d.get("type") == "bearish"]
             bull = [d for d in divs if d.get("type") == "bullish"]
@@ -360,17 +362,9 @@ def build_post_market_msg() -> str:
         today_str = (_dt.datetime.utcnow() + _dt.timedelta(hours=8)).date().strftime("%Y-%m-%d")
         wt_today = [t for t in wt_today if t.get("date") == today_str]
         if wt_today:
-            lines.append("━━━━━━━ ⭐ Watchlist 觸發 ━━━━━━━")
-            for t in wt_today[:5]:
-                sid = _esc(t.get("stock_id", ""))
-                # type_label (人類看得懂的中文標籤, 例如「現價跌破 X」) 是這次新增
-                # 補存的欄位; 舊資料 / 補存失敗時退回原始 trigger_type 代碼字串。
-                tt = _esc(t.get("type_label") or t.get("trigger_type", ""))
-                cur = t.get("current", "—")
-                val = t.get("value", "—")
-                lines.append(f"  <code>{sid}</code> {tt} (現價 {cur} / 條件 {val})")
-            if len(wt_today) > 5:
-                lines.append(f"  ... 還有 {len(wt_today) - 5} 個")
+            # 觸發當下已各推過一則 → 這裡只留一行
+            sids = list(dict.fromkeys(_esc(t.get("stock_id", "")) for t in wt_today))
+            lines.append(f"⭐ 今日自選股觸發 {len(wt_today)} 則 (已即時推播): {'、'.join(sids[:8])}")
             lines.append("")
     except Exception as _wte:
         print(f"[post_market] watchlist_today fail: {_wte}", flush=True)
@@ -385,6 +379,7 @@ def build_post_market_msg() -> str:
             real_warns = [w for w in warns if "🔴" in w or "🟡" in w]
             if real_warns:
                 lines.append("━━━━━━━ ⚠️ 組合風險檢查 ━━━━━━━")
+                LAST_RISK_WARNINGS.extend(real_warns[:3])
                 for w in real_warns[:3]:
                     lines.append(f"  {w}")
                 # 列前 2 大 sector
@@ -399,7 +394,7 @@ def build_post_market_msg() -> str:
     # === 推播命中回顧 (近 30 日各訊號準確率) — 檢視推播準不準, 建立信任感 ===
     try:
         from radar.core import signal_tracker as _sig
-        _acc = _sig.fmt_accuracy_block(lookback_days=30)
+        _acc = "" if main.get("accuracy_block") else _sig.fmt_accuracy_block(lookback_days=30)
         if _acc:
             lines.append("━━━━━━━ 🎯 推播命中回顧 (近 30 日) ━━━━━━━")
             lines.append(_acc)  # 已含 HTML 標記, 不再 _esc
@@ -407,8 +402,12 @@ def build_post_market_msg() -> str:
     except Exception as _se:
         print(f"[post_market] signal_tracker fail: {_se}", flush=True)
 
-    # Gemini advice
+    # Gemini 隔日策略; 沒有 AI 時才用規則版的「今日該做的 / 明日方向」
     gem = _gemini_next_day_advice(twii, sectors, breadth, leaders)
+    if not gem and twii:
+        lines.append("━━━━━━━ 🎯 今日決策摘要 ━━━━━━━")
+        lines.append(_build_decision_recap(twii, breadth))
+        lines.append("")
     if gem:
         lines.append("━━━━━━━ 🤖 Gemini 隔日策略 ━━━━━━━")
         lines.append(_esc(gem))
@@ -427,36 +426,13 @@ def _html_esc(s) -> str:
     return html.escape(str(s), quote=False)
 
 
-def _build_decision_recap(twii: Dict, sectors: Dict, breadth: Dict, leaders: List) -> str:
-    """產出「今日該做的 1-2 筆」+「明日方向」. 紀律專用."""
+def _build_decision_recap(twii: Dict, breadth: Dict) -> str:
+    """規則版「今日該做的」+「明日方向」(Gemini 沒回應時的備案)。大盤與強弱族群上面已經列過, 不再重印。"""
     lines = []
     pct = twii.get("pct_vs_prev", 0) if twii else 0
     range_pct = twii.get("range_pct", 0) if twii else 0
-    if pct >= 1.0:
-        market_today = f"🟢 今日大漲 {pct:+.2f}% (振幅 {range_pct:.2f}%)"
-    elif pct >= 0.3:
-        market_today = f"🟢 今日偏多 {pct:+.2f}%"
-    elif pct <= -1.0:
-        market_today = f"🔴 今日大跌 {pct:+.2f}% (振幅 {range_pct:.2f}%)"
-    elif pct <= -0.3:
-        market_today = f"🔴 今日偏空 {pct:+.2f}%"
-    else:
-        market_today = f"⚪ 今日盤整 {pct:+.2f}% (振幅 {range_pct:.2f}%)"
-    lines.append(f"<b>大盤</b>: {market_today}")
-
-    # 強弱族群
-    if sectors:
-        top3 = sectors.get("top3") or []
-        bot3 = sectors.get("bot3") or []
-        if top3:
-            tops = ", ".join(f"{s['sector']} {s['avg']:+.2f}%" for s in top3[:3])
-            lines.append(f"<b>強族</b>: {tops}")
-        if bot3:
-            bots = ", ".join(f"{s['sector']} {s['avg']:+.2f}%" for s in bot3[:3])
-            lines.append(f"<b>弱族</b>: {bots}")
 
     # 行動
-    lines.append("")
     lines.append("<b>🎬 今日該做的</b>")
     up_ratio = breadth.get("up_ratio_pct", 0) if breadth else 0
     if pct >= 1.0 and up_ratio >= 60:

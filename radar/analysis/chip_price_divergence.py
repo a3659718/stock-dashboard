@@ -286,6 +286,15 @@ def filter_by_strength(results: Dict[str, Dict],
             if r.get("strength") in strengths}
 
 
+def summary_keys(results: Dict[str, Dict]) -> List[str]:
+    """fmt_summary_tg(only_strong=True) 實際印出來的「代號|模式」。"""
+    out = []
+    for s_key in ("strong_bullish", "warning", "bearish"):
+        rows = [(sid, r) for sid, r in results.items() if r.get("strength") == s_key][:5]
+        out += [f"{sid}|{r.get('pattern', '')}" for sid, r in rows]
+    return out
+
+
 def fmt_summary_tg(results: Dict[str, Dict],
                     only_strong: bool = True) -> str:
     """格式化為 TG 訊息. only_strong=True 只顯示 strong_bullish / warning / bearish.
